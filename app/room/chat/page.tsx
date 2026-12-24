@@ -2,6 +2,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 
 type Participant = {
@@ -42,6 +43,12 @@ type PendingReaction = {
   nickname: string;
 };
 
+type ReactionMenu = {
+  messageId: string;
+  left: number;
+  top: number;
+};
+
 const availableReactions = ["❤️", "😁", "🔥", "👍", "🥂", "👀"];
 
 export default function ChatPage() {
@@ -55,9 +62,12 @@ export default function ChatPage() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [likingIds, setLikingIds] = useState<string[]>([]);
+  const [openReactionMenu, setOpenReactionMenu] =
+    useState<ReactionMenu | null>(null);
 
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const chatScrollRef = useRef<HTMLElement>(null);
   const loadRequestRef = useRef(0);
+  const shouldScrollToBottomRef = useRef(false);
 
   const pendingReactionsRef = useRef<Map<string, PendingReaction>>(
     new Map()
@@ -247,8 +257,78 @@ export default function ChatPage() {
   }, [loadMessages, router]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (!shouldScrollToBottomRef.current) return;
+
+    shouldScrollToBottomRef.current = false;
+
+    requestAnimationFrame(() => {
+      const container = chatScrollRef.current;
+
+      if (container) {
+        container.scrollTo({
+          top: container.scrollHeight,
+          behavior: "smooth",
+        });
+      }
+    });
   }, [messages]);
+
+  useEffect(() => {
+    if (!openReactionMenu) return;
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setOpenReactionMenu(null);
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [openReactionMenu]);
+
+  function toggleReactionMenu(
+    event: React.MouseEvent<HTMLButtonElement>,
+    messageId: string
+  ) {
+    if (openReactionMenu?.messageId === messageId) {
+      setOpenReactionMenu(null);
+      return;
+    }
+
+    const rect = event.currentTarget.getBoundingClientRect();
+
+    const menuWidth = 240;
+    const menuHeight = 48;
+    const margin = 12;
+
+    const left = Math.max(
+      margin,
+      Math.min(rect.left, window.innerWidth - menuWidth - margin)
+    );
+
+    const spaceAbove = rect.top;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const openAbove =
+      spaceAbove >= menuHeight + 8 || spaceAbove >= spaceBelow;
+
+    let top = openAbove
+      ? rect.top - menuHeight - 8
+      : rect.bottom + 8;
+
+    top = Math.max(
+      8,
+      Math.min(top, window.innerHeight - menuHeight - 8)
+    );
+
+    setOpenReactionMenu({
+      messageId,
+      left,
+      top,
+    });
+  }
 
   async function sendMessage(event: React.FormEvent) {
     event.preventDefault();
@@ -280,8 +360,11 @@ export default function ChatPage() {
         return;
       }
 
+      shouldScrollToBottomRef.current = true;
+
       setContent("");
       setReplyTo(null);
+
       await loadMessages();
     } catch {
       setError("Ошибка отправки сообщения");
@@ -416,6 +499,7 @@ export default function ChatPage() {
         return;
       }
 
+      setOpenReactionMenu(null);
       await loadMessages();
     } catch {
       setError("Ошибка удаления сообщения");
@@ -434,14 +518,20 @@ export default function ChatPage() {
     return messages.find((item) => item.id === message.reply_to_id);
   }
 
+  const activeMenuMessage = openReactionMenu
+    ? messages.find(
+        (message) => message.id === openReactionMenu.messageId
+      )
+    : null;
+
   return (
-    <main className="relative min-h-screen overflow-hidden bg-[#10090d] bg-[url('/images/new-year-bg.png')] bg-cover bg-center bg-fixed px-4 py-6 text-white sm:px-6">
+    <main className="relative h-[100dvh] min-h-0 overflow-hidden bg-[#10090d] bg-[url('/images/new-year-bg.png')] bg-cover bg-center bg-fixed p-3 text-white sm:px-6 sm:py-6">
       <div className="pointer-events-none fixed inset-0 bg-[#10090d]/55" />
 
       <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_top,#54233355,transparent_65%)]" />
 
-      <div className="relative mx-auto flex min-h-[90vh] max-w-3xl flex-col overflow-hidden rounded-3xl border border-[#c8aa77]/40 bg-[#21151d]/75 shadow-2xl backdrop-blur-md">
-        <header className="border-b border-[#a98754]/30 bg-[#24151d]/40 p-5 sm:p-6">
+      <div className="relative mx-auto flex h-full min-h-0 w-full max-w-4xl flex-col overflow-hidden rounded-3xl border border-[#c8aa77]/40 bg-[#21151d]/75 shadow-2xl backdrop-blur-md">
+        <header className="shrink-0 border-b border-[#a98754]/30 bg-[#24151d]/40 p-5 sm:p-6">
           <button
             onClick={() => router.push("/room")}
             className="mb-5 text-sm text-[#d8bd91] transition hover:text-white"
@@ -464,7 +554,10 @@ export default function ChatPage() {
           </p>
         </header>
 
-        <section className="flex-1 space-y-4 overflow-y-auto bg-black/10 p-4 sm:p-6">
+        <section
+          ref={chatScrollRef}
+          className="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto overflow-x-hidden overscroll-contain bg-black/10 p-4 sm:p-6"
+        >
           {loading && (
             <p className="py-10 text-center text-white/50">
               Загружаем сообщения...
@@ -485,8 +578,6 @@ export default function ChatPage() {
             const own = message.participant_id === participant?.id;
             const reply = getReply(message);
 
-            // Сортировка по количеству реакций: от большего к меньшему.
-            // При равном количестве сохраняется исходный порядок.
             const sortedReactions = [...message.reactions].sort(
               (a, b) => b.count - a.count
             );
@@ -494,23 +585,23 @@ export default function ChatPage() {
             return (
               <article
                 key={message.id}
-                className={`flex ${
+                className={`flex min-w-0 ${
                   own ? "justify-end" : "justify-start"
                 }`}
               >
                 <div
-                  className={`max-w-[88%] rounded-2xl border p-3 shadow-lg backdrop-blur-sm sm:max-w-[78%] ${
+                  className={`min-w-0 max-w-[88%] overflow-hidden rounded-2xl border p-3 shadow-lg backdrop-blur-sm sm:max-w-[78%] ${
                     own
                       ? "border-[#b99a69]/40 bg-[#60452f]/55"
                       : "border-white/10 bg-[#21151d]/75"
                   }`}
                 >
-                  <div className="mb-2 flex items-center gap-2">
-                    <span className="text-sm font-semibold text-[#e2c89d]">
+                  <div className="mb-2 flex min-w-0 items-center gap-2">
+                    <span className="min-w-0 break-words text-sm font-semibold text-[#e2c89d]">
                       {own ? "Вы" : getAuthor(message)}
                     </span>
 
-                    <span className="text-[11px] text-white/35">
+                    <span className="shrink-0 text-[11px] text-white/35">
                       {new Date(message.created_at).toLocaleTimeString(
                         "ru-RU",
                         {
@@ -522,7 +613,7 @@ export default function ChatPage() {
                   </div>
 
                   {reply && (
-                    <div className="mb-2 rounded-lg border-l-2 border-[#c5a675] bg-black/25 px-3 py-2 text-xs text-white/55">
+                    <div className="mb-2 min-w-0 break-words rounded-lg border-l-2 border-[#c5a675] bg-black/25 px-3 py-2 text-xs text-white/55">
                       Ответ на {getAuthor(reply)}:{" "}
                       {reply.deleted_at
                         ? "Сообщение удалено"
@@ -541,8 +632,8 @@ export default function ChatPage() {
                   </p>
 
                   {!message.deleted_at && (
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="mt-3 flex min-w-0 flex-wrap items-center justify-between gap-3">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         {sortedReactions.map((reaction) => {
                           const reactionKey = `${message.id}:${reaction.reaction}`;
 
@@ -574,51 +665,22 @@ export default function ChatPage() {
                           );
                         })}
 
-                        <div className="group relative">
-                          <button
-                            type="button"
-                            className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-sm text-white/45 transition hover:border-[#c5a675]/50 hover:text-[#e4c995]"
-                            aria-label="Добавить реакцию"
-                          >
-                            +
-                          </button>
-
-                          <div className="invisible absolute bottom-full left-0 z-20 mb-2 flex gap-1 rounded-xl border border-[#c8aa77]/30 bg-[#21151d] p-2 opacity-0 shadow-xl transition group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100">
-                            {availableReactions.map((emoji) => {
-                              const existing = message.reactions.find(
-                                (item) => item.reaction === emoji
-                              );
-
-                              const reactionKey = `${message.id}:${emoji}`;
-
-                              return (
-                                <button
-                                  key={emoji}
-                                  type="button"
-                                  onClick={() =>
-                                    toggleReaction(message, emoji)
-                                  }
-                                  disabled={likingIds.includes(reactionKey)}
-                                  title={
-                                    existing?.liked_by_me
-                                      ? "Убрать реакцию"
-                                      : `Поставить ${emoji}`
-                                  }
-                                  className={`rounded-lg px-1.5 py-1 text-lg transition hover:scale-125 hover:bg-white/10 disabled:opacity-40 ${
-                                    existing?.liked_by_me
-                                      ? "bg-[#b18b58]/20"
-                                      : ""
-                                  }`}
-                                >
-                                  {emoji}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
+                        <button
+                          type="button"
+                          onClick={(event) =>
+                            toggleReactionMenu(event, message.id)
+                          }
+                          className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-sm text-white/45 transition hover:border-[#c5a675]/50 hover:text-[#e4c995]"
+                          aria-label="Добавить реакцию"
+                          aria-expanded={
+                            openReactionMenu?.messageId === message.id
+                          }
+                        >
+                          +
+                        </button>
                       </div>
 
-                      <div className="flex items-center gap-3 text-xs">
+                      <div className="flex shrink-0 items-center gap-3 text-xs">
                         <button
                           onClick={() => setReplyTo(message)}
                           className="text-[#d8bd91] transition hover:text-white"
@@ -641,66 +703,120 @@ export default function ChatPage() {
               </article>
             );
           })}
-
-          <div ref={bottomRef} />
         </section>
 
-        {error && (
-          <p className="px-5 pb-2 text-sm text-red-300">
-            {error}
-          </p>
-        )}
-
-        <form
-          onSubmit={sendMessage}
-          className="border-t border-[#a98754]/30 bg-[#160e13]/65 p-4 backdrop-blur-md sm:p-5"
-        >
-          {replyTo && (
-            <div className="mb-3 flex items-center justify-between rounded-xl border border-[#c5a675]/20 bg-white/[0.06] px-3 py-2 text-sm">
-              <span className="truncate text-white/65">
-                Ответ: {getAuthor(replyTo)} — {replyTo.content}
-              </span>
-
-              <button
-                type="button"
-                onClick={() => setReplyTo(null)}
-                className="ml-3 text-[#d8bd91]"
-              >
-                ✕
-              </button>
-            </div>
+        <div className="shrink-0">
+          {error && (
+            <p className="px-5 pb-2 text-sm text-red-300">
+              {error}
+            </p>
           )}
 
-          <div className="flex items-end gap-2">
-            <textarea
-              value={content}
-              onChange={(event) => setContent(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  sendMessage(event);
-                }
-              }}
-              placeholder="Написать сообщение..."
-              maxLength={2000}
-              rows={2}
-              className="min-h-12 flex-1 resize-none rounded-2xl border border-white/10 bg-white/[0.07] px-4 py-3 text-sm text-white outline-none placeholder:text-white/35 focus:border-[#c5a675]/60"
+          <form
+            onSubmit={sendMessage}
+            className="border-t border-[#a98754]/30 bg-[#160e13]/65 p-4 backdrop-blur-md sm:p-5"
+          >
+            {replyTo && (
+              <div className="mb-3 flex min-w-0 items-center justify-between rounded-xl border border-[#c5a675]/20 bg-white/[0.06] px-3 py-2 text-sm">
+                <span className="min-w-0 truncate text-white/65">
+                  Ответ: {getAuthor(replyTo)} — {replyTo.content}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => setReplyTo(null)}
+                  className="ml-3 shrink-0 text-[#d8bd91]"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
+            <div className="flex min-w-0 items-end gap-2">
+              <textarea
+                value={content}
+                onChange={(event) => setContent(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    sendMessage(event);
+                  }
+                }}
+                placeholder="Написать сообщение..."
+                maxLength={2000}
+                rows={2}
+                className="min-h-12 min-w-0 flex-1 resize-none rounded-2xl border border-white/10 bg-white/[0.07] px-4 py-3 text-base text-white outline-none placeholder:text-white/35 focus:border-[#c5a675]/60"
+              />
+
+              <button
+                type="submit"
+                disabled={!content.trim() || sending}
+                className="shrink-0 rounded-2xl bg-[#b18b58] px-5 py-3 text-sm font-semibold text-[#1b1110] transition hover:bg-[#d0ad78] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {sending ? "..." : "Отправить"}
+              </button>
+            </div>
+
+            <p className="mt-2 text-[11px] text-white/30">
+              Enter — отправить · Shift + Enter — новая строка
+            </p>
+          </form>
+        </div>
+      </div>
+
+      {typeof document !== "undefined" &&
+        openReactionMenu &&
+        activeMenuMessage &&
+        createPortal(
+          <>
+            <div
+              className="fixed inset-0 z-[9998]"
+              onClick={() => setOpenReactionMenu(null)}
             />
 
-            <button
-              type="submit"
-              disabled={!content.trim() || sending}
-              className="rounded-2xl bg-[#b18b58] px-5 py-3 text-sm font-semibold text-[#1b1110] transition hover:bg-[#d0ad78] disabled:cursor-not-allowed disabled:opacity-40"
+            <div
+              className="fixed z-[9999] grid w-[240px] max-w-[calc(100vw-24px)] grid-cols-6 gap-1 rounded-xl border border-[#c8aa77]/40 bg-[#21151d] p-2 shadow-2xl"
+              style={{
+                left: openReactionMenu.left,
+                top: openReactionMenu.top,
+              }}
+              onClick={(event) => event.stopPropagation()}
             >
-              {sending ? "..." : "Отправить"}
-            </button>
-          </div>
+              {availableReactions.map((emoji) => {
+                const existing = activeMenuMessage.reactions.find(
+                  (item) => item.reaction === emoji
+                );
 
-          <p className="mt-2 text-[11px] text-white/30">
-            Enter — отправить · Shift + Enter — новая строка
-          </p>
-        </form>
-      </div>
+                const reactionKey = `${activeMenuMessage.id}:${emoji}`;
+
+                return (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={() => {
+                      toggleReaction(activeMenuMessage, emoji);
+                      setOpenReactionMenu(null);
+                    }}
+                    disabled={likingIds.includes(reactionKey)}
+                    title={
+                      existing?.liked_by_me
+                        ? "Убрать реакцию"
+                        : `Поставить ${emoji}`
+                    }
+                    className={`flex h-8 w-8 items-center justify-center rounded-lg text-lg transition hover:scale-110 hover:bg-white/10 disabled:opacity-40 ${
+                      existing?.liked_by_me
+                        ? "bg-[#b18b58]/25"
+                        : ""
+                    }`}
+                  >
+                    {emoji}
+                  </button>
+                );
+              })}
+            </div>
+          </>,
+          document.body
+        )}
     </main>
   );
 }

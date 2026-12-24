@@ -1,0 +1,1453 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import AnswerReviewPanel from "./AnswerReviewPanel";
+
+type Session = {
+  id: string;
+  status: "waiting" | "active" | "finished";
+  phase: "quiz" | "round_results" | "bonus_tasks" | "finished";
+  current_round: number;
+  current_question_index: number;
+  question_started_at: string | null;
+  question_ends_at: string | null;
+  is_paused: boolean;
+  paused_remaining_seconds: number | null;
+};
+
+type Question = {
+  id: string;
+  question: string;
+  options: string[];
+  points: number;
+  round_number: number;
+  question_type: "multiple_choice" | "free_response";
+};
+
+type Score = {
+  participant_id: string;
+  total_points: number;
+  participant: {
+    nickname: string;
+    avatar_url: string | null;
+  } | null;
+};
+
+type AnswerResult = {
+  is_correct: boolean | null;
+  points_earned: number | null;
+  review_status: "pending" | "reviewed";
+};
+
+type SavedAnswer = {
+  answer: string;
+  is_correct: boolean | null;
+  points_earned: number | null;
+  review_status: "pending" | "reviewed";
+};
+
+type BonusTask = {
+  id: string;
+  session_id: string;
+  task_number: number;
+  task_text: string;
+  points: number;
+  participant_id: string | null;
+  status: "pending" | "offered" | "refused" | "completed" | "skipped";
+};
+
+const QUESTION_DURATION_SECONDS = 20;
+
+export default function ChallengeGamePage() {
+  const router = useRouter();
+
+  const [session, setSession] = useState<Session | null>(null);
+  const [currentQuestion, setCurrentQuestion] = useState<Question | null>(null);
+  const [totalQuestions, setTotalQuestions] = useState(0);
+  const [scores, setScores] = useState<Score[]>([]);
+  const [bonusTasks, setBonusTasks] = useState<BonusTask[]>([]);
+  const [participantId, setParticipantId] = useState("");
+  const [selectedAnswer, setSelectedAnswer] = useState("");
+  const [answerDraft, setAnswerDraft] = useState("");
+  const [answerResult, setAnswerResult] = useState<AnswerResult | null>(null);
+  const [answered, setAnswered] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [sending, setSending] = useState(false);
+  const [startingNextRound, setStartingNextRound] = useState(false);
+  const [endingGame, setEndingGame] = useState(false);
+  const [taskActionId, setTaskActionId] = useState("");
+  const [pauseAction, setPauseAction] = useState<"pause" | "resume" | null>(
+    null
+  );
+  const [timeLeft, setTimeLeft] = useState(QUESTION_DURATION_SECONDS);
+  const [error, setError] = useState("");
+  const [isHost, setIsHost] = useState(false);
+
+  const advancingRef = useRef(false);
+  const currentQuestionIdRef = useRef("");
+  const refreshInFlightRef = useRef(false);
+
+  // Разница между временем сервера и временем устройства.
+  const serverOffsetRef = useRef(0);
+
+  // Позволяет определить, действительно ли изменился вопрос или его таймер.
+  const timerSignatureRef = useRef("");
+
+  // Общая авторизация для запросов участника и организатора.
+  const getAuthHeaders = useCallback((): Record<string, string> => {
+    const guestToken = sessionStorage.getItem("guest_session_token");
+
+    return guestToken ? { "x-guest-session": guestToken } : {};
+  }, []);
+
+  // Рассчитывает оставшееся время по серверным временным меткам.
+  const calculateRemainingTime = useCallback(
+    (currentSession: Session): number => {
+      if (currentSession.is_paused) {
+        return Math.max(
+          0,
+          Math.min(
+            QUESTION_DURATION_SECONDS,
+            currentSession.paused_remaining_seconds ?? 0
+          )
+        );
+      }
+
+      if (
+        !currentSession.question_started_at ||
+        !currentSession.question_ends_at
+      ) {
+        return 0;
+      }
+
+      const startedAt = new Date(
+        currentSession.question_started_at
+      ).getTime();
+
+      const endsAt = new Date(
+        currentSession.question_ends_at
+      ).getTime();
+
+      if (
+        !Number.isFinite(startedAt) ||
+        !Number.isFinite(endsAt) ||
+        endsAt <= startedAt
+      ) {
+        return 0;
+      }
+
+      const duration = Math.min(
+        QUESTION_DURATION_SECONDS,
+        Math.max(0, (endsAt - startedAt) / 1000)
+      );
+
+      const estimatedServerNow = Date.now() + serverOffsetRef.current;
+
+      const remaining = (endsAt - estimatedServerNow) / 1000;
+
+      // Если запланированное время старта ещё не наступило,
+      // участники видят полные 20 секунд.
+      return Math.max(0, Math.min(duration, remaining));
+    },
+    []
+  );
+
+  const loadScores = useCallback(
+    async (sessionId: string) => {
+      try {
+        const response = await fetch(
+          `/api/challenge/scores?sessionId=${sessionId}`,
+          {
+            cache: "no-store",
+            headers: getAuthHeaders(),
+          }
+        );
+
+        const data = await response.json();
+
+        if (response.ok) {
+          setScores(data.scores ?? []);
+        }
+      } catch (err) {
+        console.error("SCORES LOAD ERROR:", err);
+      }
+    },
+    [getAuthHeaders]
+  );
+
+  const loadBonusTasks = useCallback(
+    async (sessionId: string) => {
+      try {
+        const response = await fetch(
+          `/api/challenge/bonus-tasks?sessionId=${sessionId}`,
+          {
+            cache: "no-store",
+            headers: getAuthHeaders(),
+          }
+        );
+
+        const data = await response.json();
+
+        if (response.ok) {
+          setBonusTasks(data.tasks ?? []);
+        }
+      } catch (err) {
+        console.error("BONUS TASKS LOAD ERROR:", err);
+      }
+    },
+    [getAuthHeaders]
+  );
+
+  const refreshGame = useCallback(async () => {
+    if (refreshInFlightRef.current) return;
+
+    refreshInFlightRef.current = true;
+
+    try {
+      const sessionResponse = await fetch("/api/challenge/session", {
+        cache: "no-store",
+        headers: getAuthHeaders(),
+      });
+
+      const sessionData = await sessionResponse.json();
+
+      if (!sessionResponse.ok || !sessionData.session) {
+        throw new Error("Игровая комната не найдена.");
+      }
+
+      const activeSession = sessionData.session as Session;
+
+      if (activeSession.status !== "active") {
+        router.replace("/room/activities/challenge");
+        return;
+      }
+
+      // Замеряем время запроса, чтобы точнее определить смещение часов.
+      const requestStartedAt = Date.now();
+
+      const questionResponse = await fetch(
+        `/api/challenge/questions?sessionId=${activeSession.id}`,
+        {
+          cache: "no-store",
+          headers: getAuthHeaders(),
+        }
+      );
+
+      const questionData = await questionResponse.json();
+
+      const responseReceivedAt = Date.now();
+
+      if (!questionResponse.ok) {
+        throw new Error(
+          questionData.error || "Не удалось загрузить текущий вопрос."
+        );
+      }
+
+      // serverNow приходит из API в миллисекундах.
+      // Используем середину времени запроса как приблизительную точку отсчёта.
+      if (
+        typeof questionData.serverNow === "number" &&
+        Number.isFinite(questionData.serverNow)
+      ) {
+        const requestMidpoint =
+          (requestStartedAt + responseReceivedAt) / 2;
+
+        serverOffsetRef.current =
+          questionData.serverNow - requestMidpoint;
+      }
+
+      const syncedSession = questionData.session as Session;
+
+      setSession(syncedSession);
+      setTotalQuestions(questionData.totalQuestions ?? 0);
+
+      if (syncedSession.phase !== "quiz") {
+        currentQuestionIdRef.current = "";
+        timerSignatureRef.current = "";
+
+        setCurrentQuestion(null);
+        setSelectedAnswer("");
+        setAnswerDraft("");
+        setAnswerResult(null);
+        setAnswered(false);
+        setTimeLeft(0);
+
+        await loadScores(activeSession.id);
+
+        if (
+          syncedSession.phase === "bonus_tasks" ||
+          syncedSession.phase === "finished"
+        ) {
+          await loadBonusTasks(activeSession.id);
+        }
+
+        return;
+      }
+
+      const question = questionData.currentQuestion as Question | null;
+
+      const isNewQuestion =
+        question?.id !== currentQuestionIdRef.current;
+
+      const timerSignature = [
+        question?.id ?? "",
+        syncedSession.question_started_at ?? "",
+        syncedSession.question_ends_at ?? "",
+        syncedSession.is_paused ? "paused" : "active",
+        syncedSession.paused_remaining_seconds ?? "",
+      ].join("|");
+
+      const timerChanged =
+        timerSignature !== timerSignatureRef.current;
+
+      if (isNewQuestion) {
+        currentQuestionIdRef.current = question?.id ?? "";
+
+        setCurrentQuestion(question);
+        setSelectedAnswer("");
+        setAnswerDraft("");
+        setAnswerResult(null);
+        setAnswered(false);
+      } else {
+        setCurrentQuestion(question);
+      }
+
+      // Обновляем локальный отсчёт только при реальном изменении
+      // вопроса, серверного таймера или состояния паузы.
+      if (timerChanged) {
+        timerSignatureRef.current = timerSignature;
+
+        setTimeLeft(calculateRemainingTime(syncedSession));
+      }
+
+      if (questionData.hasAnswered && question) {
+        const savedAnswer = questionData.answer as SavedAnswer | null;
+
+        setAnswered(true);
+
+        if (savedAnswer) {
+          setSelectedAnswer(savedAnswer.answer);
+          setAnswerDraft(savedAnswer.answer);
+          setAnswerResult({
+            is_correct: savedAnswer.is_correct,
+            points_earned: savedAnswer.points_earned,
+            review_status: savedAnswer.review_status,
+          });
+        }
+      }
+
+      await loadScores(activeSession.id);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Ошибка синхронизации игры."
+      );
+    } finally {
+      refreshInFlightRef.current = false;
+      setLoading(false);
+    }
+  }, [
+    getAuthHeaders,
+    loadScores,
+    loadBonusTasks,
+    router,
+    calculateRemainingTime,
+  ]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function initialize() {
+      try {
+        const response = await fetch("/api/guest/me", {
+          cache: "no-store",
+          headers: getAuthHeaders(),
+        });
+
+        const data = await response.json();
+
+        if (!response.ok || !data.participant) {
+          router.replace("/room");
+          return;
+        }
+
+        if (!cancelled) {
+          setIsHost(
+            ["CREATOR", "SUPPORT"].includes(data.participant.role)
+          );
+          setParticipantId(data.participant.id);
+        }
+      } catch {
+        if (!cancelled) {
+          setError("Не удалось проверить доступ к игре.");
+        }
+      }
+    }
+
+    void initialize();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [router, getAuthHeaders]);
+
+  // Синхронизация игровой комнаты между участниками.
+  useEffect(() => {
+    void refreshGame();
+
+    const interval = window.setInterval(() => {
+      void refreshGame();
+    }, 1000);
+
+    return () => window.clearInterval(interval);
+  }, [refreshGame]);
+
+  // Таймер рассчитывается по абсолютному серверному времени.
+  // Поэтому у всех участников один срок окончания вопроса.
+  useEffect(() => {
+    if (
+      !session ||
+      session.phase !== "quiz" ||
+      !currentQuestion ||
+      session.is_paused
+    ) {
+      return;
+    }
+
+    const updateTimer = () => {
+      const remaining = calculateRemainingTime(session);
+
+      setTimeLeft((previous) => {
+        if (Math.abs(previous - remaining) < 0.02) {
+          return previous;
+        }
+
+        return remaining;
+      });
+    };
+
+    updateTimer();
+
+    const interval = window.setInterval(updateTimer, 100);
+
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [
+    session?.id,
+    session?.phase,
+    session?.is_paused,
+    session?.question_started_at,
+    session?.question_ends_at,
+    session?.paused_remaining_seconds,
+    currentQuestion?.id,
+    calculateRemainingTime,
+  ]);
+
+  // Пауза и продолжение игры.
+  async function togglePause() {
+    if (!session || !isHost || pauseAction) return;
+
+    const action = session.is_paused ? "resume" : "pause";
+
+    setPauseAction(action);
+    setError("");
+
+    try {
+      const response = await fetch("/api/challenge/session/pause", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({
+          sessionId: session.id,
+          action,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось изменить состояние игры.");
+      }
+
+      const updatedSession = (data.session ?? data) as Session;
+
+      setSession((previous) =>
+        previous
+          ? {
+              ...previous,
+              ...updatedSession,
+            }
+          : updatedSession
+      );
+
+      // При паузе используем сохранённое сервером время.
+      // При продолжении время пересчитывается после refreshGame()
+      // по новым серверным временным меткам.
+      if (action === "pause") {
+        timerSignatureRef.current = "";
+
+        setTimeLeft(
+          Math.max(
+            0,
+            Math.min(
+              QUESTION_DURATION_SECONDS,
+              updatedSession.paused_remaining_seconds ?? 0
+            )
+          )
+        );
+      }
+
+      await refreshGame();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Ошибка изменения состояния игры."
+      );
+    } finally {
+      setPauseAction(null);
+    }
+  }
+
+  // Организатор переключает вопрос для всех после окончания времени.
+  useEffect(() => {
+    if (
+      !isHost ||
+      !session ||
+      session.phase !== "quiz" ||
+      session.is_paused ||
+      !currentQuestion ||
+      timeLeft > 0 ||
+      advancingRef.current
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function advanceQuestion() {
+      advancingRef.current = true;
+
+      try {
+        const response = await fetch("/api/challenge/session/advance", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+          body: JSON.stringify({ sessionId: session?.id }),
+        });
+
+        const data = await response.json();
+
+        if (cancelled) return;
+
+        if (response.ok) {
+          await refreshGame();
+        } else if (response.status === 409) {
+          // Сервер ещё не считает вопрос завершённым.
+          // Обновляем серверное время и состояние вопроса.
+          await refreshGame();
+        } else {
+          setError(data.error || "Не удалось переключить вопрос.");
+        }
+      } catch {
+        if (!cancelled) {
+          setError("Не удалось переключить вопрос.");
+        }
+      } finally {
+        advancingRef.current = false;
+      }
+    }
+
+    void advanceQuestion();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isHost,
+    session,
+    currentQuestion,
+    timeLeft,
+    refreshGame,
+    getAuthHeaders,
+  ]);
+
+  async function submitAnswer(answer: string) {
+    if (
+      !session ||
+      !currentQuestion ||
+      session.is_paused ||
+      answered ||
+      sending ||
+      timeLeft <= 0 ||
+      !answer.trim()
+    ) {
+      return;
+    }
+
+    setSelectedAnswer(answer);
+    setSending(true);
+    setError("");
+
+    try {
+      const response = await fetch("/api/challenge/answers", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({
+          sessionId: session.id,
+          questionId: currentQuestion.id,
+          answer: answer.trim(),
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось отправить ответ.");
+      }
+
+      const status =
+        data.review_status === "pending" ? "pending" : "reviewed";
+
+      setAnswerResult({
+        is_correct: data.is_correct ?? null,
+        points_earned: data.points_earned ?? null,
+        review_status: status,
+      });
+
+      setAnswered(true);
+
+      await loadScores(session.id);
+    } catch (err) {
+      setSelectedAnswer("");
+
+      setError(
+        err instanceof Error ? err.message : "Ошибка отправки ответа."
+      );
+
+      if (timeLeft <= 0) {
+        void refreshGame();
+      }
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function startNextStage() {
+    if (!session || !isHost || startingNextRound || endingGame) return;
+
+    setStartingNextRound(true);
+    setError("");
+
+    try {
+      const response = await fetch("/api/challenge/session/next-round", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({ sessionId: session.id }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.error || "Не удалось запустить следующий этап."
+        );
+      }
+
+      await refreshGame();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Ошибка запуска следующего этапа."
+      );
+    } finally {
+      setStartingNextRound(false);
+    }
+  }
+
+  // Досрочное завершение игры организатором или помощником.
+  async function finishGame() {
+    if (!session || !isHost || endingGame || startingNextRound) return;
+
+    const confirmed = window.confirm(
+      "Завершить NEW YEAR CHALLENGE досрочно? Все участники перейдут к финальным результатам."
+    );
+
+    if (!confirmed) return;
+
+    setEndingGame(true);
+    setError("");
+
+    try {
+      const response = await fetch("/api/challenge/session/finish", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({
+          sessionId: session.id,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось завершить игру.");
+      }
+
+      await refreshGame();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Ошибка досрочного завершения игры."
+      );
+    } finally {
+      setEndingGame(false);
+    }
+  }
+
+  async function handleBonusTask(
+    task: BonusTask,
+    action: "refuse" | "complete"
+  ) {
+    if (!session || taskActionId) return;
+
+    setTaskActionId(task.id);
+    setError("");
+
+    try {
+      const response = await fetch(`/api/challenge/bonus-tasks/${task.id}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({ action }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось обновить задание.");
+      }
+
+      await loadBonusTasks(session.id);
+      await loadScores(session.id);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Ошибка обработки бонусного задания."
+      );
+    } finally {
+      setTaskActionId("");
+    }
+  }
+
+  if (loading) {
+    return (
+      <main
+        className="relative flex min-h-screen items-center justify-center bg-cover bg-center text-white"
+        style={{
+          backgroundImage:
+            "linear-gradient(rgba(16, 9, 13, 0.72), rgba(16, 9, 13, 0.82)), url('/images/new-year-bg.png')",
+          backgroundAttachment: "fixed",
+        }}
+      >
+        <p className="text-xs tracking-[0.3em] text-amber-200/70">
+          ПОДГОТОВКА К ИГРЕ...
+        </p>
+      </main>
+    );
+  }
+
+  if (error && !session) {
+    return (
+      <main
+        className="relative flex min-h-screen items-center justify-center bg-cover bg-center px-6 text-white"
+        style={{
+          backgroundImage:
+            "linear-gradient(rgba(16, 9, 13, 0.75), rgba(16, 9, 13, 0.85)), url('/images/new-year-bg.png')",
+          backgroundAttachment: "fixed",
+        }}
+      >
+        <div className="max-w-md text-center">
+          <p className="text-red-300">{error}</p>
+          <button
+            onClick={() => router.push("/room/activities/challenge")}
+            className="mt-8 text-xs tracking-[0.2em] text-amber-200"
+          >
+            ВЕРНУТЬСЯ В КОМНАТУ
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  const isRoundResults = session?.phase === "round_results";
+  const isBonusTasks = session?.phase === "bonus_tasks";
+  const isFinished = session?.phase === "finished";
+  const isPaused = session?.is_paused === true;
+
+  const myBonusTask = bonusTasks.find(
+    (task) =>
+      task.participant_id === participantId && task.status === "offered"
+  );
+
+  const completedTasks = bonusTasks.filter(
+    (task) => task.status === "completed"
+  ).length;
+
+  const skippedTasks = bonusTasks.filter(
+    (task) => task.status === "skipped"
+  ).length;
+
+  const rankedScores = [...scores].sort(
+    (a, b) => b.total_points - a.total_points
+  );
+
+  const winner = rankedScores[0];
+  const secondPlace = rankedScores[1];
+  const thirdPlace = rankedScores[2];
+
+  return (
+    <main
+      className="relative min-h-screen overflow-hidden bg-cover bg-center bg-fixed px-5 py-8 text-white md:px-10"
+      style={{
+        backgroundImage:
+          "linear-gradient(rgba(16, 9, 13, 0.76), rgba(16, 9, 13, 0.86)), url('/images/new-year-bg.png')",
+        backgroundAttachment: "fixed",
+      }}
+    >
+      <div className="pointer-events-none absolute inset-0 -z-0 bg-gradient-to-b from-[#10090d]/10 via-transparent to-[#10090d]/40" />
+
+      <div className="relative z-10 mx-auto max-w-5xl">
+        <header className="mb-12 flex items-center justify-between border-b border-white/10 pb-6">
+          <div>
+            <p className="text-[10px] tracking-[0.35em] text-amber-200/70">
+              NEW YEAR PARTY · 2027
+            </p>
+            <h1 className="mt-2 font-serif text-2xl tracking-wider">
+              NEW YEAR CHALLENGE
+            </h1>
+          </div>
+
+          <div className="text-right">
+            <p className="text-[10px] tracking-[0.2em] text-white/45">
+              РАУНД
+            </p>
+            <p className="mt-1 text-xl text-amber-200">
+              {session?.current_round ?? 1} / 5
+            </p>
+          </div>
+        </header>
+
+        {error && (
+          <div className="mb-6 rounded-xl border border-red-400/20 bg-red-950/50 p-4 text-sm text-red-200 backdrop-blur-sm">
+            {error}
+          </div>
+        )}
+
+        {isPaused && session?.phase === "quiz" && (
+          <div className="mb-8 rounded-2xl border border-amber-200/30 bg-amber-200/[0.08] px-6 py-6 text-center shadow-xl shadow-black/10 backdrop-blur-md">
+            <p className="text-xs tracking-[0.35em] text-amber-200/70">
+              NEW YEAR CHALLENGE
+            </p>
+            <h2 className="mt-3 font-serif text-2xl text-amber-100">
+              Игра на паузе
+            </h2>
+            <p className="mt-3 text-sm text-white/55">
+              Время остановлено. Ожидаем, когда организатор продолжит игру.
+            </p>
+            <p className="mt-4 text-xs tabular-nums text-amber-200/70">
+              ОСТАЛОСЬ {Math.ceil(timeLeft)} СЕК.
+            </p>
+          </div>
+        )}
+
+        {isRoundResults ? (
+          <section className="rounded-3xl border border-amber-200/20 bg-[#160d12]/75 p-10 text-center shadow-2xl shadow-black/20 backdrop-blur-md">
+            <p className="text-xs tracking-[0.3em] text-amber-200/60">
+              NEW YEAR CHALLENGE · РАУНД {session?.current_round}
+            </p>
+
+            <h2 className="mt-5 font-serif text-3xl text-amber-100">
+              Раунд завершён
+            </h2>
+
+            <p className="mt-4 text-sm text-white/50">
+              Все вопросы этого раунда пройдены.
+            </p>
+
+            <div className="mx-auto mt-8 max-w-md rounded-2xl border border-white/10 bg-black/35 p-5">
+              <p className="text-xs tracking-[0.2em] text-amber-200/60">
+                ТЕКУЩИЙ РЕЙТИНГ
+              </p>
+
+              <div className="mt-5 space-y-4">
+                {rankedScores.length === 0 ? (
+                  <p className="text-sm text-white/35">
+                    Пока нет набранных баллов.
+                  </p>
+                ) : (
+                  rankedScores.map((score, index) => (
+                    <div
+                      key={score.participant_id}
+                      className="flex items-center justify-between gap-4 text-left"
+                    >
+                      <span className="text-xs text-white/40">
+                        {index + 1}.
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-sm text-white/80">
+                        {score.participant?.nickname ?? "Участник"}
+                      </span>
+                      <span className="text-sm tabular-nums text-amber-200">
+                        {score.total_points}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {isHost ? (
+              <div className="mt-9 flex flex-col items-center gap-4">
+                <p className="text-xs tracking-[0.2em] text-white/45">
+                  {session?.current_round === 5
+                    ? "ОСНОВНАЯ ИГРА ЗАВЕРШЕНА"
+                    : "ГОТОВЫ ПРОДОЛЖИТЬ?"}
+                </p>
+
+                <button
+                  onClick={() => void startNextStage()}
+                  disabled={startingNextRound || endingGame}
+                  className="rounded-full border border-amber-200/50 bg-amber-200/10 px-10 py-4 text-xs tracking-[0.2em] text-amber-100 transition hover:bg-amber-200/20 disabled:cursor-wait disabled:opacity-50"
+                >
+                  {startingNextRound
+                    ? "ЗАПУСК..."
+                    : session?.current_round === 5
+                      ? "ПЕРЕЙТИ К БОНУСНЫМ ЗАДАНИЯМ"
+                      : "НАЧАТЬ СЛЕДУЮЩИЙ РАУНД"}
+                </button>
+
+                <button
+                  onClick={() => void finishGame()}
+                  disabled={endingGame || startingNextRound}
+                  className="rounded-full border border-red-300/30 bg-red-950/20 px-8 py-3 text-[10px] tracking-[0.2em] text-red-200/75 transition hover:border-red-300/60 hover:bg-red-950/40 hover:text-red-100 disabled:cursor-wait disabled:opacity-50"
+                >
+                  {endingGame ? "ЗАВЕРШЕНИЕ ИГРЫ..." : "ЗАВЕРШИТЬ ИГРУ"}
+                </button>
+              </div>
+            ) : (
+              <p className="mt-9 text-xs tracking-[0.2em] text-white/30">
+                ОЖИДАНИЕ ОРГАНИЗАТОРА
+              </p>
+            )}
+          </section>
+        ) : isBonusTasks ? (
+          <section>
+            <div className="mb-8 text-center">
+              <p className="text-xs tracking-[0.3em] text-amber-200/60">
+                NEW YEAR CHALLENGE · ФИНАЛЬНЫЙ ЭТАП
+              </p>
+              <h2 className="mt-5 font-serif text-3xl text-amber-100 md:text-4xl">
+                Бонусные задания
+              </h2>
+              <p className="mt-4 text-sm text-white/60">
+                Пять случайных испытаний. Отказаться можно без потери баллов.
+              </p>
+              <p className="mt-5 text-xs tracking-[0.15em] text-amber-200/70">
+                ВЫПОЛНЕНО: {completedTasks} / 5
+                {skippedTasks > 0 ? ` · ПРОПУЩЕНО: ${skippedTasks}` : ""}
+              </p>
+            </div>
+
+            {bonusTasks.length === 0 ? (
+              <div className="rounded-3xl border border-white/10 bg-[#160d12]/75 p-8 text-center backdrop-blur-md">
+                <p className="text-sm text-white/50">
+                  Загружаем бонусные задания...
+                </p>
+              </div>
+            ) : isHost ? (
+              <div className="grid gap-4">
+                {bonusTasks.map((task) => {
+                  const isBusy = taskActionId === task.id;
+
+                  return (
+                    <article
+                      key={task.id}
+                      className="rounded-2xl border border-amber-200/15 bg-[#160d12]/80 p-6 shadow-xl shadow-black/10 backdrop-blur-md"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <p className="text-xs tracking-[0.2em] text-amber-200/60">
+                          ЗАДАНИЕ {String(task.task_number).padStart(2, "0")}
+                        </p>
+                        <span className="text-sm text-amber-200">
+                          +{task.points} баллов
+                        </span>
+                      </div>
+
+                      <h3 className="mt-4 font-serif text-xl text-white/90">
+                        {task.task_text}
+                      </h3>
+
+                      <p className="mt-4 text-xs text-white/45">
+                        {task.status === "completed"
+                          ? "ВЫПОЛНЕНО"
+                          : task.status === "skipped"
+                            ? "НЕ ВЫПОЛНЕНО"
+                            : task.status === "offered"
+                              ? "ОЖИДАЕТ ВЫПОЛНЕНИЯ"
+                              : "ОЖИДАНИЕ"}
+                      </p>
+
+                      {task.status === "offered" && (
+                        <button
+                          onClick={() =>
+                            void handleBonusTask(task, "complete")
+                          }
+                          disabled={isBusy}
+                          className="mt-5 rounded-full border border-amber-200/40 bg-amber-200/10 px-6 py-3 text-xs tracking-[0.15em] text-amber-100 transition hover:bg-amber-200/20 disabled:opacity-50"
+                        >
+                          {isBusy ? "ОБРАБОТКА..." : "ПОДТВЕРДИТЬ ВЫПОЛНЕНИЕ"}
+                        </button>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            ) : myBonusTask ? (
+              <div className="mx-auto max-w-2xl rounded-3xl border border-amber-200/25 bg-[#24151a]/85 p-8 text-center shadow-2xl shadow-black/20 backdrop-blur-md md:p-12">
+                <p className="text-xs tracking-[0.3em] text-amber-200/60">
+                  ТВОЁ БОНУСНОЕ ЗАДАНИЕ
+                </p>
+
+                <h3 className="mt-8 font-serif text-2xl leading-relaxed text-amber-100 md:text-3xl">
+                  {myBonusTask.task_text}
+                </h3>
+
+                <p className="mt-6 text-sm text-amber-200">
+                  НАГРАДА · {myBonusTask.points} БАЛЛОВ
+                </p>
+
+                <p className="mt-4 text-sm text-white/55">
+                  Выполни задание перед всеми. Организатор или помощник
+                  подтвердит результат.
+                </p>
+
+                <button
+                  onClick={() => void handleBonusTask(myBonusTask, "refuse")}
+                  disabled={taskActionId === myBonusTask.id}
+                  className="mt-9 rounded-full border border-white/15 px-8 py-3 text-xs tracking-[0.2em] text-white/55 transition hover:border-red-300/40 hover:text-red-200 disabled:opacity-50"
+                >
+                  {taskActionId === myBonusTask.id
+                    ? "ОБРАБОТКА..."
+                    : "ОТКАЗАТЬСЯ ОТ ЗАДАНИЯ"}
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-3xl border border-white/10 bg-[#160d12]/80 p-8 text-center backdrop-blur-md">
+                <p className="font-serif text-2xl text-amber-100">
+                  Пока нет задания
+                </p>
+                <p className="mt-4 text-sm text-white/55">
+                  Возможно, задание уже выполняет другой участник. Следи за
+                  обновлениями — если оно перейдёт к тебе, ты увидишь его здесь.
+                </p>
+              </div>
+            )}
+          </section>
+        ) : isFinished ? (
+          <section className="space-y-10">
+            <div className="text-center">
+              <p className="text-xs tracking-[0.35em] text-amber-200/60">
+                NEW YEAR CHALLENGE · 2027
+              </p>
+
+              <h2 className="mt-5 font-serif text-4xl text-amber-100 md:text-5xl">
+                Игра завершена
+              </h2>
+
+              <p className="mt-4 text-sm text-white/55">
+                Пять раундов. Пять испытаний. И только один чемпион.
+              </p>
+            </div>
+
+            {winner ? (
+              <>
+                <div className="relative overflow-hidden rounded-3xl border border-amber-200/30 bg-gradient-to-b from-[#4a351b]/70 to-[#160d12]/85 px-6 py-12 text-center shadow-2xl shadow-black/20 backdrop-blur-md">
+                  <div className="text-5xl">🏆</div>
+
+                  <p className="mt-6 text-[10px] tracking-[0.4em] text-amber-200/60">
+                    ЧЕМПИОН ВЕЧЕРА
+                  </p>
+
+                  <h3 className="mt-4 font-serif text-4xl text-amber-100 md:text-5xl">
+                    {winner.participant?.nickname ?? "Победитель"}
+                  </h3>
+
+                  <p className="mt-5 text-2xl tabular-nums text-amber-200">
+                    {winner.total_points} баллов
+                  </p>
+
+                  <p className="mt-4 text-xs tracking-[0.2em] text-white/40">
+                    NEW YEAR CHALLENGE · 2027
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-3 items-end gap-3 md:gap-5">
+                  {[
+                    {
+                      score: secondPlace,
+                      place: "02",
+                      label: "ВТОРОЕ МЕСТО",
+                      height: "min-h-36",
+                    },
+                    {
+                      score: winner,
+                      place: "01",
+                      label: "ПОБЕДИТЕЛЬ",
+                      height: "min-h-48",
+                    },
+                    {
+                      score: thirdPlace,
+                      place: "03",
+                      label: "ТРЕТЬЕ МЕСТО",
+                      height: "min-h-32",
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.place}
+                      className={`${item.height} flex flex-col items-center justify-end rounded-t-2xl border border-amber-200/15 bg-[#160d12]/85 px-2 py-5 text-center backdrop-blur-md`}
+                    >
+                      <p className="text-2xl font-serif text-amber-200">
+                        {item.place}
+                      </p>
+
+                      <p className="mt-3 w-full truncate text-sm text-white/80">
+                        {item.score?.participant?.nickname ?? "—"}
+                      </p>
+
+                      <p className="mt-2 text-xs tabular-nums text-amber-200/70">
+                        {item.score
+                          ? `${item.score.total_points} баллов`
+                          : "—"}
+                      </p>
+
+                      <p className="mt-3 text-[8px] tracking-[0.15em] text-white/40">
+                        {item.label}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <div className="rounded-3xl border border-white/10 bg-[#160d12]/80 p-8 text-center backdrop-blur-md">
+                <p className="text-white/55">
+                  Пока нет результатов для отображения.
+                </p>
+              </div>
+            )}
+
+            <div className="rounded-3xl border border-white/10 bg-[#160d12]/85 p-7 shadow-xl shadow-black/10 backdrop-blur-md md:p-9">
+              <div className="text-center">
+                <p className="text-xs tracking-[0.3em] text-amber-200/60">
+                  ФИНАЛЬНЫЕ РЕЗУЛЬТАТЫ
+                </p>
+                <h3 className="mt-3 font-serif text-2xl text-amber-100">
+                  Общий рейтинг
+                </h3>
+                <p className="mt-2 text-xs text-white/40">
+                  Все баллы за викторину и бонусные задания
+                </p>
+              </div>
+
+              <div className="mt-8 space-y-4">
+                {rankedScores.map((score, index) => (
+                  <div
+                    key={score.participant_id}
+                    className={`flex items-center gap-4 rounded-xl border p-4 ${
+                      index === 0
+                        ? "border-amber-200/25 bg-amber-200/[0.07]"
+                        : "border-white/10 bg-black/20"
+                    }`}
+                  >
+                    <span className="w-8 text-center font-serif text-xl text-amber-200/70">
+                      {String(index + 1).padStart(2, "0")}
+                    </span>
+
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm text-white/85">
+                        {score.participant?.nickname ?? "Участник"}
+                      </p>
+                    </div>
+
+                    <span className="text-sm tabular-nums text-amber-200">
+                      {score.total_points} баллов
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="text-center">
+              <button
+                onClick={() => router.push("/room")}
+                className="rounded-full border border-amber-200/40 bg-amber-200/10 px-10 py-4 text-xs tracking-[0.2em] text-amber-100 transition hover:bg-amber-200/20"
+              >
+                ВЕРНУТЬСЯ НА ВЕЧЕРИНКУ
+              </button>
+            </div>
+          </section>
+        ) : !currentQuestion ? (
+          <section className="rounded-3xl border border-amber-200/15 bg-[#160d12]/85 p-10 text-center shadow-xl shadow-black/10 backdrop-blur-md">
+            <p className="text-xs tracking-[0.3em] text-amber-200/60">
+              ВОПРОСЫ ПОКА НЕ ДОБАВЛЕНЫ
+            </p>
+            <h2 className="mt-5 font-serif text-2xl">
+              Скоро здесь начнётся битва
+            </h2>
+            <p className="mt-4 text-sm text-white/55">
+              Банк вопросов ещё готовится. Вернитесь в игровую комнату.
+            </p>
+            <button
+              onClick={() => router.push("/room/activities/challenge")}
+              className="mt-8 rounded-full border border-amber-200/40 px-8 py-3 text-xs tracking-[0.2em] text-amber-200"
+            >
+              В КОМНАТУ
+            </button>
+          </section>
+        ) : (
+          <div className="grid gap-8 lg:grid-cols-[1fr_300px]">
+            <section>
+              <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
+                <p className="text-xs tracking-[0.25em] text-white/50">
+                  ВОПРОС{" "}
+                  {(session?.current_question_index ?? 0) + 1}
+                  {totalQuestions > 0 ? ` / ${totalQuestions}` : ""}
+                </p>
+
+                <div className="flex flex-wrap items-center gap-4">
+                  <div className="flex items-center gap-3">
+                    <div className="h-1.5 w-28 overflow-hidden rounded-full bg-white/10">
+                      <div
+                        className="h-full rounded-full bg-amber-200"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, (timeLeft / QUESTION_DURATION_SECONDS) * 100))}%`,
+                          transition: "width 100ms linear",
+                        }}
+                      />
+                    </div>
+                    <span className="w-6 text-right text-sm tabular-nums text-amber-200">
+                      {Math.ceil(timeLeft)}
+                    </span>
+                  </div>
+
+                  {isHost && (
+                    <button
+                      onClick={() => void togglePause()}
+                      disabled={pauseAction !== null}
+                      className={`rounded-full border px-5 py-2.5 text-[10px] tracking-[0.18em] transition disabled:cursor-wait disabled:opacity-50 ${
+                        isPaused
+                          ? "border-emerald-200/40 bg-emerald-200/10 text-emerald-100 hover:bg-emerald-200/20"
+                          : "border-amber-200/40 bg-amber-200/10 text-amber-100 hover:bg-amber-200/20"
+                      }`}
+                    >
+                      {pauseAction
+                        ? "ОБРАБОТКА..."
+                        : isPaused
+                          ? "▶ ПРОДОЛЖИТЬ"
+                          : "Ⅱ ПАУЗА"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-3xl border border-amber-200/20 bg-[#160d12]/85 p-7 shadow-2xl shadow-black/20 backdrop-blur-md md:p-10">
+                <p className="text-xs tracking-[0.3em] text-amber-200/70">
+                  ЦЕНА ВОПРОСА · {currentQuestion.points} БАЛЛОВ
+                </p>
+
+                <h2 className="mt-8 font-serif text-2xl leading-relaxed md:text-3xl">
+                  {currentQuestion.question}
+                </h2>
+
+                {currentQuestion.question_type === "free_response" ? (
+                  <div className="mt-9">
+                    <label className="mb-3 block text-xs tracking-[0.15em] text-white/50">
+                      ТВОЙ ОТВЕТ
+                    </label>
+
+                    <textarea
+                      value={answerDraft}
+                      onChange={(event) => setAnswerDraft(event.target.value)}
+                      disabled={
+                        answered || sending || timeLeft === 0 || isPaused
+                      }
+                      rows={4}
+                      maxLength={1000}
+                      placeholder="Напиши свой ответ..."
+                      className="w-full resize-y rounded-2xl border border-white/15 bg-black/35 px-5 py-4 text-sm leading-relaxed text-white outline-none transition placeholder:text-white/30 focus:border-amber-200/50 disabled:opacity-50"
+                    />
+
+                    <button
+                      onClick={() => void submitAnswer(answerDraft)}
+                      disabled={
+                        answered ||
+                        sending ||
+                        timeLeft === 0 ||
+                        isPaused ||
+                        !answerDraft.trim()
+                      }
+                      className="mt-4 rounded-full border border-amber-200/40 bg-amber-200/10 px-8 py-4 text-xs tracking-[0.2em] text-amber-100 transition hover:bg-amber-200/20 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {sending ? "ОТПРАВКА..." : "ОТПРАВИТЬ ОТВЕТ"}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="mt-9 grid gap-3">
+                    {(currentQuestion.options ?? []).map((option, index) => {
+                      const isSelected = selectedAnswer === option;
+
+                      return (
+                        <button
+                          key={`${currentQuestion.id}-${index}`}
+                          onClick={() => void submitAnswer(option)}
+                          disabled={
+                            answered || sending || timeLeft === 0 || isPaused
+                          }
+                          className={`rounded-2xl border px-5 py-5 text-left text-sm transition ${
+                            isSelected
+                              ? "border-amber-200 bg-amber-200/10 text-amber-100"
+                              : "border-white/15 bg-black/20 text-white/80 hover:border-amber-200/40 hover:bg-white/[0.04]"
+                          } disabled:cursor-not-allowed disabled:opacity-60`}
+                        >
+                          <span className="mr-4 text-amber-200/60">
+                            {String.fromCharCode(65 + index)}
+                          </span>
+                          {option}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {answered && answerResult && (
+                  <div className="mt-8 rounded-2xl border border-amber-200/20 bg-amber-200/[0.07] p-6">
+                    {answerResult.review_status === "pending" ? (
+                      <>
+                        <p className="text-lg font-serif text-amber-200">
+                          Ответ отправлен!
+                        </p>
+                        <p className="mt-2 text-sm text-white/60">
+                          Ожидаем проверки Creator или Support. Результат
+                          появится здесь автоматически.
+                        </p>
+                        <p className="mt-3 text-xs tracking-[0.15em] text-amber-200/60">
+                          ОЖИДАЕТ ПРОВЕРКИ
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="text-lg font-serif text-amber-200">
+                          {answerResult.is_correct === true
+                            ? "Верно! Отличная работа."
+                            : currentQuestion.question_type === "free_response"
+                              ? "Ответ не засчитан."
+                              : "Неверно."}
+                        </p>
+                        <p className="mt-2 text-sm text-white/60">
+                          Получено баллов: {answerResult.points_earned ?? 0}
+                        </p>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {timeLeft === 0 && !answered && !isPaused && (
+                  <div className="mt-8 rounded-2xl border border-white/10 bg-black/25 p-5 text-sm text-white/60">
+                    Время вышло. Ответ на этот вопрос больше недоступен.
+                    {!isHost && (
+                      <p className="mt-2 text-white/45">
+                        Ожидаем переключения вопроса организатором.
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {isHost && session && participantId && (
+                <AnswerReviewPanel
+                  sessionId={session.id}
+                  reviewerId={participantId}
+                />
+              )}
+            </section>
+
+            <aside className="rounded-3xl border border-white/10 bg-[#160d12]/85 p-6 shadow-xl shadow-black/10 backdrop-blur-md">
+              <p className="text-xs tracking-[0.25em] text-amber-200/70">
+                ТЕКУЩИЙ РЕЙТИНГ
+              </p>
+
+              <div className="mt-6 space-y-5">
+                {rankedScores.length === 0 ? (
+                  <p className="text-sm text-white/45">
+                    Пока нет набранных баллов.
+                  </p>
+                ) : (
+                  rankedScores.map((score, index) => (
+                    <div
+                      key={score.participant_id}
+                      className="flex items-center gap-3"
+                    >
+                      <span className="w-5 text-xs text-amber-200/60">
+                        {index + 1}
+                      </span>
+
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm text-white/85">
+                          {score.participant?.nickname ?? "Участник"}
+                        </p>
+                      </div>
+
+                      <span className="text-sm tabular-nums text-amber-200">
+                        {score.total_points}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </aside>
+          </div>
+        )}
+
+        {isHost && isRoundResults && session && participantId && (
+          <AnswerReviewPanel
+            sessionId={session.id}
+            reviewerId={participantId}
+          />
+        )}
+
+        <footer className="mt-14 text-center">
+          <p className="text-[10px] tracking-[0.35em] text-white/35">
+            ONE NIGHT · ONE CHAMPION
+          </p>
+        </footer>
+      </div>
+    </main>
+  );
+}

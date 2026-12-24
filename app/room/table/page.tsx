@@ -1,7 +1,7 @@
 
 "use client";
-import DishesSection from "./dishes-section";
 
+import DishesSection from "./dishes-section";
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 
@@ -263,7 +263,21 @@ export default function TablePage() {
 
         <DishesSection />
 
-        <section className="mt-6 rounded-3xl border border-[#c8aa77]/30 bg-[#24151d]/80 p-6 shadow-2xl backdrop-blur-md">
+        {/* Декоративный переход к личным предпочтениям */}
+        <div className="my-14 flex items-center gap-4">
+          <div className="h-px flex-1 bg-gradient-to-r from-transparent to-[#c8aa77]/50" />
+
+          <div className="flex flex-col items-center gap-1">
+            <span className="text-[9px] tracking-[0.4em] text-[#c8aa77]/55">
+              PERSONAL DETAILS
+            </span>
+            <span className="text-sm text-[#c8aa77]/80">✦</span>
+          </div>
+
+          <div className="h-px flex-1 bg-gradient-to-l from-transparent to-[#c8aa77]/50" />
+        </div>
+
+        <section className="mt-0 rounded-3xl border border-[#c8aa77]/30 bg-[#24151d]/80 p-6 shadow-2xl backdrop-blur-md">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-xl font-medium text-[#e4c995]">

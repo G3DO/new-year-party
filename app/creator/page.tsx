@@ -29,7 +29,11 @@ export default function CreatorLoginPage() {
         return;
       }
 
-      router.push("/creator/dashboard");
+      // Убираем сохранённую сессию обычного участника.
+      sessionStorage.removeItem("guest_session_token");
+
+      // Открываем основную комнату как Creator.
+      router.replace("/room");
     } catch {
       setError("Не удалось подключиться к серверу");
     } finally {

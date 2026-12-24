@@ -12,6 +12,13 @@ type Participant = {
   status: string;
 };
 
+type Winner = {
+  participant_id: string;
+  nickname: string;
+  avatar_url: string | null;
+  total_points: number;
+};
+
 const modules = [
   {
     title: "Общий чат",
@@ -45,18 +52,44 @@ const modules = [
   },
   {
     title: "Активности",
-    description: "Скоро здесь появится модуль",
-    active: false,
-    path: "",
+    description: "Идеи, развлечения и новогодние соревнования",
+    active: true,
+    path: "/room/activities",
+  },
+];
+
+const podiumPlaces = [
+  {
+    place: "02",
+    title: "ВТОРОЕ МЕСТО",
+    height: "h-36",
+    accent: "border-white/20",
+  },
+  {
+    place: "01",
+    title: "ЧЕМПИОН",
+    height: "h-48",
+    accent: "border-[#d9b66f]/60",
+  },
+  {
+    place: "03",
+    title: "ТРЕТЬЕ МЕСТО",
+    height: "h-28",
+    accent: "border-[#b77d55]/50",
   },
 ];
 
 export default function RoomPage() {
   const router = useRouter();
+
   const [participant, setParticipant] = useState<Participant | null>(null);
   const [loading, setLoading] = useState(true);
+  const [winners, setWinners] = useState<Winner[]>([]);
+  const [challengeFinished, setChallengeFinished] = useState(false);
 
   useEffect(() => {
+    let isMounted = true;
+
     async function checkAccess() {
       try {
         const sessionToken = sessionStorage.getItem("guest_session_token");
@@ -82,15 +115,54 @@ export default function RoomPage() {
         }
 
         const data = await response.json();
-        setParticipant(data.participant);
+
+        if (isMounted) {
+          setParticipant(data.participant);
+        }
       } catch (error) {
         console.error(error);
       } finally {
-        setLoading(false);
+        if (isMounted) {
+          setLoading(false);
+        }
+      }
+    }
+
+    async function loadHallOfFame() {
+      try {
+        const sessionToken = sessionStorage.getItem("guest_session_token");
+
+        const response = await fetch("/api/challenge/hall-of-fame", {
+          cache: "no-store",
+          headers: sessionToken
+            ? { "x-guest-session": sessionToken }
+            : {},
+        });
+
+        if (!response.ok) {
+          return;
+        }
+
+        const data = await response.json();
+
+        if (isMounted) {
+          setChallengeFinished(data.finished === true);
+          setWinners(data.finished ? data.winners || [] : []);
+        }
+      } catch (error) {
+        console.error("HALL OF FAME LOAD ERROR:", error);
       }
     }
 
     checkAccess();
+    loadHallOfFame();
+
+    const interval = setInterval(loadHallOfFame, 10000);
+
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
   }, [router]);
 
   if (loading) {
@@ -108,6 +180,12 @@ export default function RoomPage() {
       </main>
     );
   }
+
+  const podiumWinners = [
+    winners[1],
+    winners[0],
+    winners[2],
+  ];
 
   return (
     <main className="relative min-h-screen overflow-hidden bg-[#10090d] bg-[url('/images/new-year-bg.png')] bg-cover bg-center bg-fixed px-5 py-10 text-white">
@@ -159,6 +237,105 @@ export default function RoomPage() {
             </button>
           ))}
         </div>
+
+        {/* НОВОГОДНИЙ ПЬЕДЕСТАЛ */}
+        <section className="mt-12 overflow-hidden rounded-3xl border border-[#c8aa77]/30 bg-[#1d1119]/80 px-5 pb-8 pt-8 shadow-2xl backdrop-blur-md sm:px-10">
+          <div className="text-center">
+            <p className="text-[10px] tracking-[0.35em] text-[#c8aa77]/70">
+              ЭТА НОЧЬ ВОЙДЁТ В ИСТОРИЮ
+            </p>
+
+            <h2 className="mt-3 text-2xl font-semibold tracking-[0.12em] text-[#e4c995] sm:text-3xl">
+              ЗАЛ СЛАВЫ
+            </h2>
+
+            <p className="mt-3 text-xs tracking-wider text-white/40">
+              {challengeFinished
+                ? "ИТОГИ NEW YEAR CHALLENGE"
+                : "Здесь появятся имена победителей нашей новогодней ночи"}
+            </p>
+          </div>
+
+          <div className="mt-7 text-center">
+            <div className="text-5xl text-[#d9b66f] drop-shadow-[0_0_18px_rgba(217,182,111,0.35)]">
+              ♛
+            </div>
+            <p className="mt-2 text-[10px] tracking-[0.35em] text-[#c8aa77]">
+              NEW YEAR 2027
+            </p>
+          </div>
+
+          <div className="mx-auto mt-8 grid max-w-3xl grid-cols-3 items-end gap-2 sm:gap-5">
+            {podiumPlaces.map((item, index) => {
+              const winner = challengeFinished
+                ? podiumWinners[index]
+                : null;
+
+              return (
+                <div
+                  key={item.place}
+                  className="flex min-w-0 flex-col items-center"
+                >
+                  <div
+                    className={`mb-3 flex h-16 w-16 items-center justify-center overflow-hidden rounded-full border ${item.accent} bg-[#2c1b24]/80 shadow-[0_0_25px_rgba(217,182,111,0.08)] sm:h-20 sm:w-20`}
+                  >
+                    {winner?.avatar_url ? (
+                      <img
+                        src={winner.avatar_url}
+                        alt={winner.nickname}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <span className="text-2xl text-[#c8aa77]/60 sm:text-3xl">
+                        {winner ? winner.nickname.charAt(0).toUpperCase() : "?"}
+                      </span>
+                    )}
+                  </div>
+
+                  <p className="mb-2 text-center text-[9px] tracking-wider text-white/45 sm:text-[10px]">
+                    {item.title}
+                  </p>
+
+                  {winner && (
+                    <>
+                      <p className="mb-1 max-w-full truncate text-center text-xs font-medium text-[#e4c995] sm:text-sm">
+                        {winner.nickname}
+                      </p>
+                      <p className="mb-2 text-[10px] text-white/45">
+                        {winner.total_points} ОЧКОВ
+                      </p>
+                    </>
+                  )}
+
+                  <div
+                    className={`flex w-full ${item.height} items-center justify-center rounded-t-xl border border-b-0 ${item.accent} bg-gradient-to-b from-[#69404a]/80 to-[#24151d]/95`}
+                  >
+                    <span className="text-3xl font-semibold text-[#e4c995]/80 sm:text-4xl">
+                      {item.place}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="mt-6 text-center">
+            {challengeFinished && winners.length > 0 ? (
+              <>
+                <p className="text-sm font-medium tracking-widest text-[#e4c995]">
+                  {winners[0].nickname} — ЧЕМПИОН NEW YEAR 2027
+                </p>
+                <p className="mt-2 text-[10px] tracking-[0.2em] text-white/35">
+                  ПОБЕДИТЕЛЬ НАВСЕГДА ВОЙДЁТ В ИСТОРИЮ ЭТОЙ НОЧИ
+                </p>
+              </>
+            ) : (
+              <p className="text-[10px] tracking-[0.2em] text-white/30">
+                ЗДЕСЬ БУДЕТ ИМЯ ПОБЕДИТЕЛЯ
+              </p>
+            )}
+          </div>
+        </section>
 
         <p className="mt-14 text-center text-xs tracking-widest text-white/30">
           31 ДЕКАБРЯ 2026 · 2027
