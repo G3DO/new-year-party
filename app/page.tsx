@@ -18,8 +18,11 @@ export default function Home() {
   });
 
   useEffect(() => {
+    const target = new Date("2027-01-01T00:00:00+03:00").getTime();
+
+    let timer: ReturnType<typeof setTimeout>;
+
     const update = () => {
-      const target = new Date("2027-01-01T00:00:00+03:00").getTime();
       const diff = Math.max(0, target - Date.now());
 
       setTime({
@@ -28,11 +31,29 @@ export default function Home() {
         minutes: String(Math.floor((diff / 60000) % 60)).padStart(2, "0"),
         seconds: String(Math.floor((diff / 1000) % 60)).padStart(2, "0"),
       });
+
+      if (diff > 0) {
+        // Синхронизируем обновление с началом следующей секунды.
+        const delay = 1000 - (Date.now() % 1000);
+        timer = setTimeout(update, delay);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        clearTimeout(timer);
+        update();
+      }
     };
 
     update();
-    const timer = setInterval(update, 1000);
-    return () => clearInterval(timer);
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, []);
 
   const units = [
