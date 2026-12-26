@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
@@ -25,6 +26,16 @@ type Props = {
   reviewerId: string;
 };
 
+function getAuthHeaders(): Record<string, string> {
+  const token = sessionStorage.getItem("guest_session_token");
+
+  if (!token) return {};
+
+  return {
+    "x-guest-session": token,
+  };
+}
+
 export default function AnswerReviewPanel({
   sessionId,
   reviewerId,
@@ -38,8 +49,11 @@ export default function AnswerReviewPanel({
   const loadAnswers = useCallback(async () => {
     try {
       const response = await fetch(
-        `/api/challenge/answers/pending?sessionId=${sessionId}`,
-        { cache: "no-store" }
+        `/api/challenge/answers/pending?sessionId=${encodeURIComponent(sessionId)}`,
+        {
+          cache: "no-store",
+          headers: getAuthHeaders(),
+        }
       );
 
       const data = await response.json();
@@ -82,7 +96,10 @@ export default function AnswerReviewPanel({
     try {
       const response = await fetch("/api/challenge/answers/review", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
         body: JSON.stringify({ answerId, decision }),
       });
 

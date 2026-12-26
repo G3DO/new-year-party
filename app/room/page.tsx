@@ -94,11 +94,13 @@ export default function RoomPage() {
       try {
         const sessionToken = sessionStorage.getItem("guest_session_token");
 
+        const headers: HeadersInit = sessionToken
+          ? { "x-guest-session": sessionToken }
+          : {};
+
         const response = await fetch("/api/guest/me", {
           cache: "no-store",
-          headers: sessionToken
-            ? { "x-guest-session": sessionToken }
-            : {},
+          headers,
         });
 
         if (response.status === 401) {
@@ -116,8 +118,32 @@ export default function RoomPage() {
 
         const data = await response.json();
 
-        if (isMounted) {
-          setParticipant(data.participant);
+        if (!data.participant) {
+          throw new Error("Не удалось получить данные участника");
+        }
+
+        if (!isMounted) return;
+
+        setParticipant(data.participant);
+
+        // Фиксируем первый вход участника в общую комнату.
+        try {
+          const presenceResponse = await fetch("/api/room/presence", {
+            method: "POST",
+            cache: "no-store",
+            headers,
+          });
+
+          if (!presenceResponse.ok) {
+            const presenceData = await presenceResponse.json().catch(() => ({}));
+
+            console.error(
+              "ROOM PRESENCE ERROR:",
+              presenceData.error || "Не удалось зафиксировать присутствие"
+            );
+          }
+        } catch (presenceError) {
+          console.error("ROOM PRESENCE REQUEST ERROR:", presenceError);
         }
       } catch (error) {
         console.error(error);
@@ -188,7 +214,10 @@ export default function RoomPage() {
   ];
 
   return (
-    <main className="relative min-h-screen overflow-hidden bg-[#10090d] bg-[url('/images/new-year-bg.png')] bg-cover bg-center bg-fixed px-5 py-10 text-white">
+    <main
+      className="relative min-h-screen overflow-hidden bg-[#10090d] bg-cover bg-center bg-fixed px-5 py-10 text-white"
+      style={{ backgroundImage: "url('/images/new-year-bg.png')" }}
+    >
       <div className="pointer-events-none absolute inset-0 bg-[#10090d]/55" />
       <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top,#54233355,transparent_65%)]" />
 

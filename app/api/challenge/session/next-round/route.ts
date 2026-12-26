@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import { getApprovedGuest } from "@/lib/guest-session";
 import { supabaseAdmin } from "@/lib/supabase-admin";
@@ -82,25 +83,40 @@ async function ensureBonusTasks(sessionId: string) {
     return;
   }
 
-  const { data: participants, error: participantsError } =
+  // Получаем только фактически подключившихся участников этой сессии
+  const { data: challengeParticipants, error: participantsError } =
     await supabaseAdmin
-      .from("participants")
-      .select("id")
-      .eq("status", "approved");
+      .from("challenge_participants")
+      .select("participant_id")
+      .eq("session_id", sessionId);
 
-  if (participantsError || !participants || participants.length === 0) {
-    throw new Error("Не удалось получить список участников");
+  if (participantsError) {
+    console.error("CHALLENGE BONUS ROSTER ERROR:", participantsError);
+    throw new Error("Не удалось получить состав участников игры");
+  }
+
+  const participantIds = [
+    ...new Set(
+      (challengeParticipants || []).map((item) => item.participant_id)
+    ),
+  ];
+
+  if (participantIds.length === 0) {
+    throw new Error(
+      "Невозможно распределить бонусные задания: к игре не подключился ни один участник"
+    );
   }
 
   const selectedTasks = shuffle(TASK_BANK).slice(0, 5);
-  const shuffledParticipants = shuffle(participants);
+  const shuffledParticipantIds = shuffle(participantIds);
 
   const taskRows = selectedTasks.map((task, index) => ({
     session_id: sessionId,
     task_number: index + 1,
     task_text: task.text,
     points: task.points,
-    participant_id: shuffledParticipants[index % shuffledParticipants.length].id,
+    participant_id:
+      shuffledParticipantIds[index % shuffledParticipantIds.length],
     status: "offered",
   }));
 

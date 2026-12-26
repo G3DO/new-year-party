@@ -50,14 +50,14 @@ export async function PATCH(request: NextRequest, context: Context) {
     }
 
     const { id } = await context.params;
-    const body = await request.json();
+    const body = await request.json().catch(() => ({}));
     const action = body.action;
 
     const { data: task, error: taskError } = await supabaseAdmin
       .from("challenge_bonus_tasks")
       .select("*, session:challenge_sessions!challenge_bonus_tasks_session_id_fkey(id, status, phase)")
       .eq("id", id)
-      .single();
+      .maybeSingle();
 
     if (taskError || !task) {
       return NextResponse.json(
@@ -81,6 +81,35 @@ export async function PATCH(request: NextRequest, context: Context) {
       );
     }
 
+    // Получаем фактический состав именно этой игровой сессии
+    const { data: roster, error: rosterError } = await supabaseAdmin
+      .from("challenge_participants")
+      .select("participant_id")
+      .eq("session_id", task.session_id);
+
+    if (rosterError) {
+      console.error("BONUS TASK ROSTER ERROR:", rosterError);
+
+      return NextResponse.json(
+        { error: "Не удалось проверить состав участников игры" },
+        { status: 500 }
+      );
+    }
+
+    const rosterIds = [
+      ...new Set((roster || []).map((item) => item.participant_id)),
+    ];
+
+    const rosterSet = new Set(rosterIds);
+
+    // Проверяем, что назначенный получатель входит в состав игры
+    if (task.participant_id && !rosterSet.has(task.participant_id)) {
+      return NextResponse.json(
+        { error: "Получатель задания не входит в состав этой игры" },
+        { status: 409 }
+      );
+    }
+
     // Отказ участника
     if (action === "refuse") {
       if (task.status !== "offered") {
@@ -97,6 +126,14 @@ export async function PATCH(request: NextRequest, context: Context) {
         );
       }
 
+      if (!rosterSet.has(participant.id)) {
+        return NextResponse.json(
+          { error: "Вы не входите в состав этой игровой сессии" },
+          { status: 403 }
+        );
+      }
+
+      // Сохраняем отказ текущего получателя
       const { data: refusal, error: refusalError } = await supabaseAdmin
         .from("challenge_bonus_task_attempts")
         .update({
@@ -111,12 +148,17 @@ export async function PATCH(request: NextRequest, context: Context) {
 
       if (refusalError || !refusal) {
         console.error("BONUS REFUSAL ERROR:", refusalError);
+
         return NextResponse.json(
-          { error: "Не удалось сохранить отказ. Возможно, задание уже изменилось." },
+          {
+            error:
+              "Не удалось сохранить отказ. Возможно, задание уже изменилось.",
+          },
           { status: 409 }
         );
       }
 
+      // Получаем всех, кто уже пробовал выполнить это задание
       const { data: attempts, error: attemptsError } = await supabaseAdmin
         .from("challenge_bonus_task_attempts")
         .select("participant_id")
@@ -124,43 +166,67 @@ export async function PATCH(request: NextRequest, context: Context) {
 
       if (attemptsError) {
         console.error("BONUS ATTEMPTS ERROR:", attemptsError);
+
         return NextResponse.json(
           { error: "Не удалось проверить историю отказов" },
           { status: 500 }
         );
       }
 
-      const triedIds = (attempts || []).map((item) => item.participant_id);
+      const triedIds = new Set(
+        (attempts || []).map((item) => item.participant_id)
+      );
 
-      const { data: remaining, error: remainingError } = await supabaseAdmin
-        .from("participants")
-        .select("id")
-        .eq("status", "approved")
-        .not("id", "in", `(${triedIds.join(",")})`);
+      // Исключаем всех, кто уже получал это задание
+      // Кандидаты берутся только из фактического состава игры
+      const remainingIds = rosterIds.filter(
+        (participantId) => !triedIds.has(participantId)
+      );
 
-      if (remainingError) {
-        console.error("BONUS REMAINING PARTICIPANTS ERROR:", remainingError);
-        return NextResponse.json(
-          { error: "Не удалось выбрать следующего участника" },
-          { status: 500 }
-        );
+      let remaining: Array<{ id: string }> = [];
+
+      if (remainingIds.length > 0) {
+        const { data: remainingParticipants, error: remainingError } =
+          await supabaseAdmin
+            .from("participants")
+            .select("id")
+            .in("id", remainingIds)
+            .eq("status", "approved");
+
+        if (remainingError) {
+          console.error(
+            "BONUS REMAINING PARTICIPANTS ERROR:",
+            remainingError
+          );
+
+          return NextResponse.json(
+            { error: "Не удалось выбрать следующего участника" },
+            { status: 500 }
+          );
+        }
+
+        remaining = remainingParticipants || [];
       }
 
-      if (!remaining || remaining.length === 0) {
-        const { error: closeError } = await supabaseAdmin
+      // Если больше некому передать задание — закрываем его
+      if (remaining.length === 0) {
+        const { data: closedTask, error: closeError } = await supabaseAdmin
           .from("challenge_bonus_tasks")
           .update({
             status: "skipped",
             participant_id: null,
           })
           .eq("id", id)
-          .eq("status", "offered");
+          .eq("status", "offered")
+          .select("id")
+          .maybeSingle();
 
-        if (closeError) {
+        if (closeError || !closedTask) {
           console.error("BONUS TASK CLOSE ERROR:", closeError);
+
           return NextResponse.json(
             { error: "Не удалось закрыть задание" },
-            { status: 500 }
+            { status: 409 }
           );
         }
 
@@ -173,8 +239,35 @@ export async function PATCH(request: NextRequest, context: Context) {
         });
       }
 
+      // Выбираем следующего участника только из оставшегося состава
       const nextParticipant =
         remaining[Math.floor(Math.random() * remaining.length)];
+
+      // Сначала атомарно переназначаем задание
+      const { data: updatedTask, error: taskUpdateError } =
+        await supabaseAdmin
+          .from("challenge_bonus_tasks")
+          .update({
+            participant_id: nextParticipant.id,
+            status: "offered",
+          })
+          .eq("id", id)
+          .eq("status", "offered")
+          .eq("participant_id", participant.id)
+          .select("id")
+          .maybeSingle();
+
+      if (taskUpdateError || !updatedTask) {
+        console.error(
+          "BONUS NEXT PARTICIPANT UPDATE ERROR:",
+          taskUpdateError
+        );
+
+        return NextResponse.json(
+          { error: "Задание уже изменилось или не удалось его переназначить" },
+          { status: 409 }
+        );
+      }
 
       const { error: attemptCreateError } = await supabaseAdmin
         .from("challenge_bonus_task_attempts")
@@ -186,28 +279,22 @@ export async function PATCH(request: NextRequest, context: Context) {
 
       if (attemptCreateError) {
         console.error("BONUS NEXT ATTEMPT ERROR:", attemptCreateError);
+
+        // Возвращаем задание прежнему получателю,
+        // если историю новой попытки сохранить не удалось
+        await supabaseAdmin
+          .from("challenge_bonus_tasks")
+          .update({
+            participant_id: participant.id,
+            status: "offered",
+          })
+          .eq("id", id)
+          .eq("participant_id", nextParticipant.id)
+          .eq("status", "offered");
+
         return NextResponse.json(
-          { error: "Не удалось передать задание" },
+          { error: "Не удалось сохранить передачу задания" },
           { status: 500 }
-        );
-      }
-
-      const { data: updatedTask, error: taskUpdateError } = await supabaseAdmin
-        .from("challenge_bonus_tasks")
-        .update({
-          participant_id: nextParticipant.id,
-          status: "offered",
-        })
-        .eq("id", id)
-        .eq("status", "offered")
-        .select("id")
-        .maybeSingle();
-
-      if (taskUpdateError || !updatedTask) {
-        console.error("BONUS NEXT PARTICIPANT UPDATE ERROR:", taskUpdateError);
-        return NextResponse.json(
-          { error: "Не удалось назначить следующего участника" },
-          { status: 409 }
         );
       }
 
@@ -223,7 +310,10 @@ export async function PATCH(request: NextRequest, context: Context) {
     if (action === "complete") {
       if (!["CREATOR", "SUPPORT"].includes(participant.role)) {
         return NextResponse.json(
-          { error: "Подтвердить выполнение может только организатор или помощник" },
+          {
+            error:
+              "Подтвердить выполнение может только организатор или помощник",
+          },
           { status: 403 }
         );
       }
@@ -231,6 +321,13 @@ export async function PATCH(request: NextRequest, context: Context) {
       if (task.status !== "offered" || !task.participant_id) {
         return NextResponse.json(
           { error: "Это задание нельзя подтвердить" },
+          { status: 409 }
+        );
+      }
+
+      if (!rosterSet.has(task.participant_id)) {
+        return NextResponse.json(
+          { error: "Получатель задания не входит в состав этой игры" },
           { status: 409 }
         );
       }
@@ -248,8 +345,12 @@ export async function PATCH(request: NextRequest, context: Context) {
 
       if (taskUpdateError || !completedTask) {
         console.error("BONUS COMPLETE TASK ERROR:", taskUpdateError);
+
         return NextResponse.json(
-          { error: "Задание уже изменилось или не удалось его завершить" },
+          {
+            error:
+              "Задание уже изменилось или не удалось его завершить",
+          },
           { status: 409 }
         );
       }
@@ -292,8 +393,12 @@ export async function PATCH(request: NextRequest, context: Context) {
 
       if (scoreLoadError) {
         console.error("BONUS SCORE LOAD ERROR:", scoreLoadError);
+
         return NextResponse.json(
-          { error: "Задание подтверждено, но не удалось загрузить рейтинг" },
+          {
+            error:
+              "Задание подтверждено, но не удалось загрузить рейтинг",
+          },
           { status: 500 }
         );
       }
@@ -312,8 +417,12 @@ export async function PATCH(request: NextRequest, context: Context) {
 
       if (scoreError) {
         console.error("BONUS SCORE UPDATE ERROR:", scoreError);
+
         return NextResponse.json(
-          { error: "Не удалось начислить баллы. Обратись к организатору." },
+          {
+            error:
+              "Не удалось начислить баллы. Обратись к организатору.",
+          },
           { status: 500 }
         );
       }
@@ -334,6 +443,7 @@ export async function PATCH(request: NextRequest, context: Context) {
     );
   } catch (error) {
     console.error("BONUS TASK PATCH ERROR:", error);
+
     return NextResponse.json(
       { error: "Внутренняя ошибка" },
       { status: 500 }

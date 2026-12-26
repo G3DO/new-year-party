@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import { getApprovedGuest } from "@/lib/guest-session";
 import { supabaseAdmin } from "@/lib/supabase-admin";
@@ -56,6 +57,20 @@ export async function POST(request: NextRequest) {
       if (message.includes("OWN_ANSWER")) {
         return NextResponse.json(
           { error: "Нельзя проверять собственный ответ" },
+          { status: 403 }
+        );
+      }
+
+      if (message.includes("REVIEW_ROLE_FORBIDDEN")) {
+        return NextResponse.json(
+          { error: "Ваша роль не позволяет проверять этот ответ" },
+          { status: 403 }
+        );
+      }
+
+      if (message.includes("INVALID_PARTICIPANT")) {
+        return NextResponse.json(
+          { error: "Проверяющий или автор ответа не найден либо не допущен к игре" },
           { status: 403 }
         );
       }

@@ -6,6 +6,9 @@ import ParticipantsManager from "./participants-manager";
 import InvitationsManager from "./invitations-manager";
 import JoinRequestsManager from "./join-requests-manager";
 
+// Панель использует динамические данные авторизации.
+export const instant = false;
+
 export default async function CreatorDashboard() {
   const secret = process.env.CREATOR_ACCESS_CODE;
   const cookieStore = await cookies();

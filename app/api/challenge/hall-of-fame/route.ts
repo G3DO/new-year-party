@@ -35,10 +35,36 @@ export async function GET(request: NextRequest) {
       });
     }
 
+    const { data: roster, error: rosterError } = await supabaseAdmin
+      .from("challenge_participants")
+      .select("participant_id")
+      .eq("session_id", session.id);
+
+    if (rosterError) {
+      console.error("HALL OF FAME ROSTER ERROR:", rosterError);
+
+      return NextResponse.json(
+        { error: "Не удалось загрузить состав участников" },
+        { status: 500 }
+      );
+    }
+
+    const participantIds = [
+      ...new Set((roster || []).map((item) => item.participant_id)),
+    ];
+
+    if (participantIds.length === 0) {
+      return NextResponse.json({
+        finished: true,
+        winners: [],
+      });
+    }
+
     const { data: participants, error: participantsError } =
       await supabaseAdmin
         .from("participants")
         .select("id, nickname, avatar_url")
+        .in("id", participantIds)
         .eq("status", "approved");
 
     if (participantsError) {
@@ -53,7 +79,8 @@ export async function GET(request: NextRequest) {
     const { data: scores, error: scoresError } = await supabaseAdmin
       .from("challenge_scores")
       .select("participant_id, total_points")
-      .eq("session_id", session.id);
+      .eq("session_id", session.id)
+      .in("participant_id", participantIds);
 
     if (scoresError) {
       console.error("HALL OF FAME SCORES ERROR:", scoresError);

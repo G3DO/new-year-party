@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import { getApprovedGuest } from "@/lib/guest-session";
 import { supabaseAdmin } from "@/lib/supabase-admin";
@@ -107,7 +108,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const body = await request.json();
+    const body = await request.json().catch(() => ({}));
     const sessionId =
       typeof body.sessionId === "string" ? body.sessionId : "";
 
@@ -122,7 +123,7 @@ export async function POST(request: NextRequest) {
       .from("challenge_sessions")
       .select("id, status")
       .eq("id", sessionId)
-      .single();
+      .maybeSingle();
 
     if (sessionError || !session) {
       return NextResponse.json(
@@ -159,44 +160,55 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { data: participants, error: participantsError } =
+    // Получаем только участников, подключившихся к этой игровой сессии
+    const { data: challengeParticipants, error: participantsError } =
       await supabaseAdmin
-        .from("participants")
-        .select("id")
-        .eq("status", "approved");
+        .from("challenge_participants")
+        .select("participant_id")
+        .eq("session_id", sessionId);
 
-    if (participantsError || !participants || participants.length === 0) {
+    if (participantsError) {
       console.error("BONUS PARTICIPANTS LOAD ERROR:", participantsError);
       return NextResponse.json(
-        { error: "Нет допущенных участников для выдачи заданий" },
+        { error: "Не удалось загрузить состав участников игры" },
         { status: 500 }
       );
     }
 
+    const participantIds = [
+      ...new Set(
+        (challengeParticipants || []).map((item) => item.participant_id)
+      ),
+    ];
+
+    if (participantIds.length === 0) {
+      return NextResponse.json(
+        { error: "Нет подключившихся участников для выдачи заданий" },
+        { status: 409 }
+      );
+    }
+
     const selectedTasks = shuffle(TASK_BANK).slice(0, 5);
-    const shuffledParticipants = shuffle(participants);
+    const shuffledParticipantIds = shuffle(participantIds);
 
-    const taskRows = selectedTasks.map((task, index) => {
-      const assignedParticipant =
-        shuffledParticipants[index % shuffledParticipants.length];
-
-      return {
-        session_id: sessionId,
-        task_number: index + 1,
-        task_text: task.text,
-        points: task.points,
-        participant_id: assignedParticipant.id,
-        status: "offered",
-      };
-    });
+    const taskRows = selectedTasks.map((task, index) => ({
+      session_id: sessionId,
+      task_number: index + 1,
+      task_text: task.text,
+      points: task.points,
+      participant_id:
+        shuffledParticipantIds[index % shuffledParticipantIds.length],
+      status: "offered",
+    }));
 
     const { data: createdTasks, error: createError } = await supabaseAdmin
       .from("challenge_bonus_tasks")
       .insert(taskRows)
       .select("*");
 
-    if (createError || !createdTasks) {
+    if (createError || !createdTasks || createdTasks.length !== 5) {
       console.error("BONUS TASKS CREATE ERROR:", createError);
+
       return NextResponse.json(
         { error: "Не удалось создать бонусные задания" },
         { status: 500 }
@@ -215,8 +227,14 @@ export async function POST(request: NextRequest) {
 
     if (attemptsError) {
       console.error("BONUS TASK ATTEMPTS CREATE ERROR:", attemptsError);
+
+      await supabaseAdmin
+        .from("challenge_bonus_tasks")
+        .delete()
+        .eq("session_id", sessionId);
+
       return NextResponse.json(
-        { error: "Задания созданы, но не удалось сохранить историю выдачи" },
+        { error: "Не удалось сохранить историю выдачи заданий" },
         { status: 500 }
       );
     }

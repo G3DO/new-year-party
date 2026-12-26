@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -58,6 +59,49 @@ type BonusTask = {
 };
 
 const QUESTION_DURATION_SECONDS = 20;
+const REQUEST_TIMEOUT_MS = 8000;
+const ADVANCE_CHECK_INTERVAL_MS = 250;
+
+function getPointsLabel(points: number): string {
+  const lastTwoDigits = Math.abs(points) % 100;
+  const lastDigit = Math.abs(points) % 10;
+
+  if (lastTwoDigits >= 11 && lastTwoDigits <= 14) {
+    return "баллов";
+  }
+
+  if (lastDigit === 1) {
+    return "балл";
+  }
+
+  if (lastDigit >= 2 && lastDigit <= 4) {
+    return "балла";
+  }
+
+  return "баллов";
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<{ response: Response; data: any }> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+
+    const data = await response.json();
+
+    return { response, data };
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
 
 export default function ChallengeGamePage() {
   const router = useRouter();
@@ -85,23 +129,27 @@ export default function ChallengeGamePage() {
   const [isHost, setIsHost] = useState(false);
 
   const advancingRef = useRef(false);
+  const advanceRetryAfterRef = useRef(0);
+
   const currentQuestionIdRef = useRef("");
   const refreshInFlightRef = useRef(false);
+  const refreshRequestedRef = useRef(false);
+  const scoresInFlightRef = useRef(false);
+  const bonusTasksInFlightRef = useRef(false);
+  const mountedRef = useRef(false);
 
-  // Разница между временем сервера и временем устройства.
+  // Защита от повторной регистрации участника в одной игровой сессии.
+  const challengeJoinRef = useRef("");
+
   const serverOffsetRef = useRef(0);
-
-  // Позволяет определить, действительно ли изменился вопрос или его таймер.
   const timerSignatureRef = useRef("");
 
-  // Общая авторизация для запросов участника и организатора.
   const getAuthHeaders = useCallback((): Record<string, string> => {
     const guestToken = sessionStorage.getItem("guest_session_token");
 
     return guestToken ? { "x-guest-session": guestToken } : {};
   }, []);
 
-  // Рассчитывает оставшееся время по серверным временным меткам.
   const calculateRemainingTime = useCallback(
     (currentSession: Session): number => {
       if (currentSession.is_paused) {
@@ -143,11 +191,8 @@ export default function ChallengeGamePage() {
       );
 
       const estimatedServerNow = Date.now() + serverOffsetRef.current;
-
       const remaining = (endsAt - estimatedServerNow) / 1000;
 
-      // Если запланированное время старта ещё не наступило,
-      // участники видят полные 20 секунд.
       return Math.max(0, Math.min(duration, remaining));
     },
     []
@@ -155,8 +200,12 @@ export default function ChallengeGamePage() {
 
   const loadScores = useCallback(
     async (sessionId: string) => {
+      if (scoresInFlightRef.current) return;
+
+      scoresInFlightRef.current = true;
+
       try {
-        const response = await fetch(
+        const { response, data } = await fetchJsonWithTimeout(
           `/api/challenge/scores?sessionId=${sessionId}`,
           {
             cache: "no-store",
@@ -164,13 +213,13 @@ export default function ChallengeGamePage() {
           }
         );
 
-        const data = await response.json();
-
-        if (response.ok) {
+        if (response.ok && mountedRef.current) {
           setScores(data.scores ?? []);
         }
       } catch (err) {
         console.error("SCORES LOAD ERROR:", err);
+      } finally {
+        scoresInFlightRef.current = false;
       }
     },
     [getAuthHeaders]
@@ -178,8 +227,12 @@ export default function ChallengeGamePage() {
 
   const loadBonusTasks = useCallback(
     async (sessionId: string) => {
+      if (bonusTasksInFlightRef.current) return;
+
+      bonusTasksInFlightRef.current = true;
+
       try {
-        const response = await fetch(
+        const { response, data } = await fetchJsonWithTimeout(
           `/api/challenge/bonus-tasks?sessionId=${sessionId}`,
           {
             cache: "no-store",
@@ -187,30 +240,34 @@ export default function ChallengeGamePage() {
           }
         );
 
-        const data = await response.json();
-
-        if (response.ok) {
+        if (response.ok && mountedRef.current) {
           setBonusTasks(data.tasks ?? []);
         }
       } catch (err) {
         console.error("BONUS TASKS LOAD ERROR:", err);
+      } finally {
+        bonusTasksInFlightRef.current = false;
       }
     },
     [getAuthHeaders]
   );
 
+  // Синхронизация игровой сессии и текущего вопроса.
+  // Если обновление уже выполняется, следующий запрос не теряется.
   const refreshGame = useCallback(async () => {
-    if (refreshInFlightRef.current) return;
+    if (refreshInFlightRef.current) {
+      refreshRequestedRef.current = true;
+      return;
+    }
 
     refreshInFlightRef.current = true;
 
     try {
-      const sessionResponse = await fetch("/api/challenge/session", {
-        cache: "no-store",
-        headers: getAuthHeaders(),
-      });
-
-      const sessionData = await sessionResponse.json();
+      const { response: sessionResponse, data: sessionData } =
+        await fetchJsonWithTimeout("/api/challenge/session", {
+          cache: "no-store",
+          headers: getAuthHeaders(),
+        });
 
       if (!sessionResponse.ok || !sessionData.session) {
         throw new Error("Игровая комната не найдена.");
@@ -219,22 +276,22 @@ export default function ChallengeGamePage() {
       const activeSession = sessionData.session as Session;
 
       if (activeSession.status !== "active") {
-        router.replace("/room/activities/challenge");
+        if (mountedRef.current) {
+          router.replace("/room/activities/challenge");
+        }
         return;
       }
 
-      // Замеряем время запроса, чтобы точнее определить смещение часов.
       const requestStartedAt = Date.now();
 
-      const questionResponse = await fetch(
-        `/api/challenge/questions?sessionId=${activeSession.id}`,
-        {
-          cache: "no-store",
-          headers: getAuthHeaders(),
-        }
-      );
-
-      const questionData = await questionResponse.json();
+      const { response: questionResponse, data: questionData } =
+        await fetchJsonWithTimeout(
+          `/api/challenge/questions?sessionId=${activeSession.id}`,
+          {
+            cache: "no-store",
+            headers: getAuthHeaders(),
+          }
+        );
 
       const responseReceivedAt = Date.now();
 
@@ -244,8 +301,6 @@ export default function ChallengeGamePage() {
         );
       }
 
-      // serverNow приходит из API в миллисекундах.
-      // Используем середину времени запроса как приблизительную точку отсчёта.
       if (
         typeof questionData.serverNow === "number" &&
         Number.isFinite(questionData.serverNow)
@@ -258,6 +313,8 @@ export default function ChallengeGamePage() {
       }
 
       const syncedSession = questionData.session as Session;
+
+      if (!mountedRef.current) return;
 
       setSession(syncedSession);
       setTotalQuestions(questionData.totalQuestions ?? 0);
@@ -273,13 +330,13 @@ export default function ChallengeGamePage() {
         setAnswered(false);
         setTimeLeft(0);
 
-        await loadScores(activeSession.id);
+        void loadScores(activeSession.id);
 
         if (
           syncedSession.phase === "bonus_tasks" ||
           syncedSession.phase === "finished"
         ) {
-          await loadBonusTasks(activeSession.id);
+          void loadBonusTasks(activeSession.id);
         }
 
         return;
@@ -313,11 +370,8 @@ export default function ChallengeGamePage() {
         setCurrentQuestion(question);
       }
 
-      // Обновляем локальный отсчёт только при реальном изменении
-      // вопроса, серверного таймера или состояния паузы.
       if (timerChanged) {
         timerSignatureRef.current = timerSignature;
-
         setTimeLeft(calculateRemainingTime(syncedSession));
       }
 
@@ -337,14 +391,29 @@ export default function ChallengeGamePage() {
         }
       }
 
-      await loadScores(activeSession.id);
+      void loadScores(activeSession.id);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Ошибка синхронизации игры."
-      );
+      if (mountedRef.current) {
+        setError(
+          err instanceof Error ? err.message : "Ошибка синхронизации игры."
+        );
+      }
     } finally {
       refreshInFlightRef.current = false;
-      setLoading(false);
+
+      if (mountedRef.current) {
+        setLoading(false);
+      }
+
+      if (refreshRequestedRef.current && mountedRef.current) {
+        refreshRequestedRef.current = false;
+
+        window.setTimeout(() => {
+          if (mountedRef.current) {
+            void refreshGame();
+          }
+        }, 0);
+      }
     }
   }, [
     getAuthHeaders,
@@ -353,6 +422,15 @@ export default function ChallengeGamePage() {
     router,
     calculateRemainingTime,
   ]);
+
+  // Отслеживаем время жизни компонента.
+  useEffect(() => {
+    mountedRef.current = true;
+
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -391,7 +469,84 @@ export default function ChallengeGamePage() {
     };
   }, [router, getAuthHeaders]);
 
-  // Синхронизация игровой комнаты между участниками.
+  // Фиксируем фактическое подключение участника к NEW YEAR CHALLENGE.
+  // Запрос выполняется один раз для пары sessionId + participantId.
+  // При временной ошибке повторяем попытку через 3 секунды.
+  // Этот механизм не вмешивается в таймер и переключение вопросов.
+  useEffect(() => {
+    if (
+      !session ||
+      session.status !== "active" ||
+      !participantId
+    ) {
+      return;
+    }
+
+    const registrationKey = `${session.id}:${participantId}`;
+
+    if (challengeJoinRef.current === registrationKey) {
+      return;
+    }
+
+    let cancelled = false;
+    let retryTimer: number | null = null;
+
+    async function registerChallengePresence() {
+      if (cancelled) return;
+
+      try {
+        const { response, data } = await fetchJsonWithTimeout(
+          "/api/challenge/participants/join",
+          {
+            method: "POST",
+            cache: "no-store",
+            headers: {
+              "Content-Type": "application/json",
+              ...getAuthHeaders(),
+            },
+            body: JSON.stringify({
+              sessionId: session!.id,
+            }),
+          }
+        );
+
+        if (!response.ok) {
+          throw new Error(
+            data.error || "Не удалось зафиксировать подключение к Challenge."
+          );
+        }
+
+        if (cancelled) return;
+
+        challengeJoinRef.current = registrationKey;
+
+        console.log(
+          "CHALLENGE PRESENCE REGISTERED:",
+          data.alreadyRecorded ? "already recorded" : "new connection"
+        );
+      } catch (err) {
+        if (cancelled) return;
+
+        console.error("CHALLENGE PRESENCE ERROR:", err);
+
+        retryTimer = window.setTimeout(() => {
+          void registerChallengePresence();
+        }, 3000);
+      }
+    }
+
+    void registerChallengePresence();
+
+    return () => {
+      cancelled = true;
+
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
+    };
+  }, [session?.id, session?.status, participantId, getAuthHeaders]);
+
+  // Периодическая синхронизация плюс обновление при возвращении на вкладку.
   useEffect(() => {
     void refreshGame();
 
@@ -399,11 +554,27 @@ export default function ChallengeGamePage() {
       void refreshGame();
     }, 1000);
 
-    return () => window.clearInterval(interval);
+    const syncWhenVisible = () => {
+      if (document.visibilityState === "visible") {
+        void refreshGame();
+      }
+    };
+
+    const syncOnFocus = () => {
+      void refreshGame();
+    };
+
+    document.addEventListener("visibilitychange", syncWhenVisible);
+    window.addEventListener("focus", syncOnFocus);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", syncWhenVisible);
+      window.removeEventListener("focus", syncOnFocus);
+    };
   }, [refreshGame]);
 
-  // Таймер рассчитывается по абсолютному серверному времени.
-  // Поэтому у всех участников один срок окончания вопроса.
+  // Отображаемый таймер рассчитывается по абсолютному серверному времени.
   useEffect(() => {
     if (
       !session ||
@@ -444,7 +615,6 @@ export default function ChallengeGamePage() {
     calculateRemainingTime,
   ]);
 
-  // Пауза и продолжение игры.
   async function togglePause() {
     if (!session || !isHost || pauseAction) return;
 
@@ -483,9 +653,6 @@ export default function ChallengeGamePage() {
           : updatedSession
       );
 
-      // При паузе используем сохранённое сервером время.
-      // При продолжении время пересчитывается после refreshGame()
-      // по новым серверным временным меткам.
       if (action === "pause") {
         timerSignatureRef.current = "";
 
@@ -512,67 +679,127 @@ export default function ChallengeGamePage() {
     }
   }
 
-  // Организатор переключает вопрос для всех после окончания времени.
+  const questionExpired = timeLeft <= 0;
+
+  // НЕЗАВИСИМЫЙ АВТОПЕРЕХОД.
+  //
+  // В отличие от прежнего варианта, этот механизм не зависит от
+  // questionExpired и React-перерисовки.
+  //
+  // Каждые 250 мс проверяется реальный остаток времени по серверному
+  // дедлайну. Когда время истекает, отправляется запрос на переход.
+  //
+  // Если сервер отвечает 409, клиент синхронизируется и повторяет попытку.
+  // Если запрос завершается ошибкой, клиент также повторяет попытку.
+  // Серверный CAS защищает от двойного переключения вопроса.
+
   useEffect(() => {
     if (
-      !isHost ||
       !session ||
       session.phase !== "quiz" ||
       session.is_paused ||
-      !currentQuestion ||
-      timeLeft > 0 ||
-      advancingRef.current
+      !currentQuestion
     ) {
       return;
     }
 
-    let cancelled = false;
+    const activeSessionId = session.id;
 
-    async function advanceQuestion() {
+    async function tryAdvanceQuestion() {
+      if (!mountedRef.current) return;
+      if (advancingRef.current) return;
+
+      // Не отправляем запросы слишком часто после ответа сервера.
+      if (Date.now() < advanceRetryAfterRef.current) return;
+
+      // Проверяем абсолютный дедлайн, а не React-состояние timeLeft.
+      const remaining = calculateRemainingTime(session as Session);
+
+      if (remaining > 0) return;
+
       advancingRef.current = true;
 
       try {
-        const response = await fetch("/api/challenge/session/advance", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...getAuthHeaders(),
-          },
-          body: JSON.stringify({ sessionId: session?.id }),
-        });
-
-        const data = await response.json();
-
-        if (cancelled) return;
+        const { response, data } = await fetchJsonWithTimeout(
+          "/api/challenge/session/advance",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...getAuthHeaders(),
+            },
+            body: JSON.stringify({ sessionId: activeSessionId }),
+          }
+        );
 
         if (response.ok) {
-          await refreshGame();
-        } else if (response.status === 409) {
-          // Сервер ещё не считает вопрос завершённым.
-          // Обновляем серверное время и состояние вопроса.
-          await refreshGame();
-        } else {
-          setError(data.error || "Не удалось переключить вопрос.");
+          // Даже если сервер сообщил alreadyAdvanced, синхронизируемся
+          // с актуальным состоянием сессии.
+          advanceRetryAfterRef.current = Date.now() + 1000;
+
+          if (mountedRef.current) {
+            setError("");
+            await refreshGame();
+          }
+
+          return;
         }
-      } catch {
-        if (!cancelled) {
-          setError("Не удалось переключить вопрос.");
+
+        if (response.status === 409) {
+          // Например, сервер считает, что дедлайн ещё не наступил,
+          // либо вопрос уже переключил другой участник.
+          advanceRetryAfterRef.current = Date.now() + 1000;
+
+          if (mountedRef.current) {
+            await refreshGame();
+          }
+
+          return;
+        }
+
+        console.error("CHALLENGE ADVANCE ERROR:", data);
+
+        advanceRetryAfterRef.current = Date.now() + 1500;
+
+        if (mountedRef.current) {
+          setError(
+            data.error || "Не удалось переключить вопрос. Повторяем попытку..."
+          );
+        }
+      } catch (err) {
+        console.error("CHALLENGE ADVANCE REQUEST ERROR:", err);
+
+        advanceRetryAfterRef.current = Date.now() + 1500;
+
+        if (mountedRef.current) {
+          setError("Связь с игрой прервалась. Повторяем синхронизацию...");
         }
       } finally {
         advancingRef.current = false;
       }
     }
 
-    void advanceQuestion();
+    // Проверяем сразу, не ожидая первого интервала.
+    void tryAdvanceQuestion();
+
+    const watchdog = window.setInterval(() => {
+      void tryAdvanceQuestion();
+    }, ADVANCE_CHECK_INTERVAL_MS);
 
     return () => {
-      cancelled = true;
+      window.clearInterval(watchdog);
     };
   }, [
-    isHost,
-    session,
-    currentQuestion,
-    timeLeft,
+    session?.id,
+    session?.phase,
+    session?.is_paused,
+    session?.current_round,
+    session?.current_question_index,
+    session?.question_started_at,
+    session?.question_ends_at,
+    session?.paused_remaining_seconds,
+    currentQuestion?.id,
+    calculateRemainingTime,
     refreshGame,
     getAuthHeaders,
   ]);
@@ -677,7 +904,6 @@ export default function ChallengeGamePage() {
     }
   }
 
-  // Досрочное завершение игры организатором или помощником.
   async function finishGame() {
     if (!session || !isHost || endingGame || startingNextRound) return;
 
@@ -803,7 +1029,10 @@ export default function ChallengeGamePage() {
   const isFinished = session?.phase === "finished";
   const isPaused = session?.is_paused === true;
 
-  const myBonusTask = bonusTasks.find(
+  // Получаем ВСЕ активные задания текущего участника.
+  // Это важно, если при небольшом количестве игроков одному человеку
+  // назначено больше одного бонусного задания.
+  const myBonusTasks = bonusTasks.filter(
     (task) =>
       task.participant_id === participantId && task.status === "offered"
   );
@@ -983,81 +1212,190 @@ export default function ChallengeGamePage() {
                 </p>
               </div>
             ) : isHost ? (
-              <div className="grid gap-4">
-                {bonusTasks.map((task) => {
+              <div className="space-y-8">
+                {myBonusTasks.length > 0 && (
+                  <div>
+                    <div className="mb-4 text-center">
+                      <p className="text-xs tracking-[0.3em] text-amber-200/70">
+                        ВАШИ БОНУСНЫЕ ЗАДАНИЯ
+                      </p>
+                      <p className="mt-2 text-sm text-white/45">
+                        Здесь собраны все задания, назначенные лично вам.
+                      </p>
+                    </div>
+
+                    <div className="grid gap-4">
+                      {myBonusTasks.map((task) => {
+                        const isBusy = taskActionId === task.id;
+
+                        return (
+                          <article
+                            key={task.id}
+                            className="rounded-3xl border border-amber-200/30 bg-[#24151a]/90 p-7 text-center shadow-xl shadow-black/20 backdrop-blur-md md:p-9"
+                          >
+                            <p className="text-xs tracking-[0.25em] text-amber-200/65">
+                              ВАШЕ ЗАДАНИЕ · №
+                              {String(task.task_number).padStart(2, "0")}
+                            </p>
+
+                            <h3 className="mt-6 font-serif text-2xl leading-relaxed text-amber-100 md:text-3xl">
+                              {task.task_text}
+                            </h3>
+
+                            <p className="mt-5 text-sm text-amber-200">
+                              НАГРАДА · {task.points}{" "}
+                              {getPointsLabel(task.points).toUpperCase()}
+                            </p>
+
+                            <p className="mt-4 text-sm text-white/55">
+                              Выполните задание перед всеми. После выполнения
+                              Creator или Support подтвердит результат.
+                            </p>
+
+                            <button
+                              onClick={() =>
+                                void handleBonusTask(task, "refuse")
+                              }
+                              disabled={isBusy}
+                              className="mt-7 rounded-full border border-white/15 px-8 py-3 text-xs tracking-[0.2em] text-white/55 transition hover:border-red-300/40 hover:text-red-200 disabled:opacity-50"
+                            >
+                              {isBusy
+                                ? "ОБРАБОТКА..."
+                                : "ОТКАЗАТЬСЯ ОТ ЭТОГО ЗАДАНИЯ"}
+                            </button>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <div className="mb-4 text-center">
+                    <p className="text-xs tracking-[0.3em] text-amber-200/60">
+                      ОБЩИЙ СПИСОК
+                    </p>
+                    <p className="mt-2 text-sm text-white/40">
+                      Все пять заданий и их текущий статус.
+                    </p>
+                  </div>
+
+                  <div className="grid gap-4">
+                    {bonusTasks.map((task) => {
+                      const isBusy = taskActionId === task.id;
+                      const isAssignedToMe =
+                        task.participant_id === participantId &&
+                        task.status === "offered";
+
+                      return (
+                        <article
+                          key={task.id}
+                          className={`rounded-2xl border bg-[#160d12]/80 p-6 shadow-xl shadow-black/10 backdrop-blur-md ${
+                            isAssignedToMe
+                              ? "border-amber-200/35"
+                              : "border-amber-200/15"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <p className="text-xs tracking-[0.2em] text-amber-200/60">
+                              ЗАДАНИЕ{" "}
+                              {String(task.task_number).padStart(2, "0")}
+                            </p>
+                            <span className="text-sm text-amber-200">
+                              +{task.points} баллов
+                            </span>
+                          </div>
+
+                          <h3 className="mt-4 font-serif text-xl text-white/90">
+                            {task.task_text}
+                          </h3>
+
+                          <p className="mt-4 text-xs text-white/45">
+                            {task.status === "completed"
+                              ? "ВЫПОЛНЕНО"
+                              : task.status === "skipped"
+                                ? "НЕ ВЫПОЛНЕНО"
+                                : task.status === "offered"
+                                  ? isAssignedToMe
+                                    ? "НАЗНАЧЕНО ВАМ · ОЖИДАЕТ ВЫПОЛНЕНИЯ"
+                                    : "ОЖИДАЕТ ВЫПОЛНЕНИЯ"
+                                  : "ОЖИДАНИЕ"}
+                          </p>
+
+                          {task.status === "offered" && (
+                            <button
+                              onClick={() =>
+                                void handleBonusTask(task, "complete")
+                              }
+                              disabled={isBusy}
+                              className="mt-5 rounded-full border border-amber-200/40 bg-amber-200/10 px-6 py-3 text-xs tracking-[0.15em] text-amber-100 transition hover:bg-amber-200/20 disabled:opacity-50"
+                            >
+                              {isBusy
+                                ? "ОБРАБОТКА..."
+                                : "ПОДТВЕРДИТЬ ВЫПОЛНЕНИЕ"}
+                            </button>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            ) : myBonusTasks.length > 0 ? (
+              <div className="mx-auto max-w-2xl space-y-5">
+                <div className="text-center">
+                  <p className="text-xs tracking-[0.3em] text-amber-200/60">
+                    {myBonusTasks.length > 1
+                      ? "ТВОИ БОНУСНЫЕ ЗАДАНИЯ"
+                      : "ТВОЁ БОНУСНОЕ ЗАДАНИЕ"}
+                  </p>
+                  {myBonusTasks.length > 1 && (
+                    <p className="mt-3 text-sm text-white/50">
+                      У тебя несколько заданий. Каждое можно выполнить или
+                      отклонить отдельно.
+                    </p>
+                  )}
+                </div>
+
+                {myBonusTasks.map((task) => {
                   const isBusy = taskActionId === task.id;
 
                   return (
                     <article
                       key={task.id}
-                      className="rounded-2xl border border-amber-200/15 bg-[#160d12]/80 p-6 shadow-xl shadow-black/10 backdrop-blur-md"
+                      className="rounded-3xl border border-amber-200/25 bg-[#24151a]/85 p-8 text-center shadow-2xl shadow-black/20 backdrop-blur-md md:p-12"
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <p className="text-xs tracking-[0.2em] text-amber-200/60">
-                          ЗАДАНИЕ {String(task.task_number).padStart(2, "0")}
-                        </p>
-                        <span className="text-sm text-amber-200">
-                          +{task.points} баллов
-                        </span>
-                      </div>
+                      <p className="text-xs tracking-[0.25em] text-amber-200/60">
+                        ЗАДАНИЕ{" "}
+                        {String(task.task_number).padStart(2, "0")}
+                      </p>
 
-                      <h3 className="mt-4 font-serif text-xl text-white/90">
+                      <h3 className="mt-7 font-serif text-2xl leading-relaxed text-amber-100 md:text-3xl">
                         {task.task_text}
                       </h3>
 
-                      <p className="mt-4 text-xs text-white/45">
-                        {task.status === "completed"
-                          ? "ВЫПОЛНЕНО"
-                          : task.status === "skipped"
-                            ? "НЕ ВЫПОЛНЕНО"
-                            : task.status === "offered"
-                              ? "ОЖИДАЕТ ВЫПОЛНЕНИЯ"
-                              : "ОЖИДАНИЕ"}
+                      <p className="mt-6 text-sm text-amber-200">
+                        НАГРАДА · {task.points}{" "}
+                        {getPointsLabel(task.points).toUpperCase()}
                       </p>
 
-                      {task.status === "offered" && (
-                        <button
-                          onClick={() =>
-                            void handleBonusTask(task, "complete")
-                          }
-                          disabled={isBusy}
-                          className="mt-5 rounded-full border border-amber-200/40 bg-amber-200/10 px-6 py-3 text-xs tracking-[0.15em] text-amber-100 transition hover:bg-amber-200/20 disabled:opacity-50"
-                        >
-                          {isBusy ? "ОБРАБОТКА..." : "ПОДТВЕРДИТЬ ВЫПОЛНЕНИЕ"}
-                        </button>
-                      )}
+                      <p className="mt-4 text-sm text-white/55">
+                        Выполни задание перед всеми. Организатор или помощник
+                        подтвердит результат.
+                      </p>
+
+                      <button
+                        onClick={() => void handleBonusTask(task, "refuse")}
+                        disabled={isBusy}
+                        className="mt-8 rounded-full border border-white/15 px-8 py-3 text-xs tracking-[0.2em] text-white/55 transition hover:border-red-300/40 hover:text-red-200 disabled:opacity-50"
+                      >
+                        {isBusy
+                          ? "ОБРАБОТКА..."
+                          : "ОТКАЗАТЬСЯ ОТ ЗАДАНИЯ"}
+                      </button>
                     </article>
                   );
                 })}
-              </div>
-            ) : myBonusTask ? (
-              <div className="mx-auto max-w-2xl rounded-3xl border border-amber-200/25 bg-[#24151a]/85 p-8 text-center shadow-2xl shadow-black/20 backdrop-blur-md md:p-12">
-                <p className="text-xs tracking-[0.3em] text-amber-200/60">
-                  ТВОЁ БОНУСНОЕ ЗАДАНИЕ
-                </p>
-
-                <h3 className="mt-8 font-serif text-2xl leading-relaxed text-amber-100 md:text-3xl">
-                  {myBonusTask.task_text}
-                </h3>
-
-                <p className="mt-6 text-sm text-amber-200">
-                  НАГРАДА · {myBonusTask.points} БАЛЛОВ
-                </p>
-
-                <p className="mt-4 text-sm text-white/55">
-                  Выполни задание перед всеми. Организатор или помощник
-                  подтвердит результат.
-                </p>
-
-                <button
-                  onClick={() => void handleBonusTask(myBonusTask, "refuse")}
-                  disabled={taskActionId === myBonusTask.id}
-                  className="mt-9 rounded-full border border-white/15 px-8 py-3 text-xs tracking-[0.2em] text-white/55 transition hover:border-red-300/40 hover:text-red-200 disabled:opacity-50"
-                >
-                  {taskActionId === myBonusTask.id
-                    ? "ОБРАБОТКА..."
-                    : "ОТКАЗАТЬСЯ ОТ ЗАДАНИЯ"}
-                </button>
               </div>
             ) : (
               <div className="rounded-3xl border border-white/10 bg-[#160d12]/80 p-8 text-center backdrop-blur-md">
@@ -1279,7 +1617,8 @@ export default function ChallengeGamePage() {
 
               <div className="rounded-3xl border border-amber-200/20 bg-[#160d12]/85 p-7 shadow-2xl shadow-black/20 backdrop-blur-md md:p-10">
                 <p className="text-xs tracking-[0.3em] text-amber-200/70">
-                  ЦЕНА ВОПРОСА · {currentQuestion.points} БАЛЛОВ
+                  ЦЕНА ВОПРОСА · {currentQuestion.points}{" "}
+                  {getPointsLabel(currentQuestion.points).toUpperCase()}
                 </p>
 
                 <h2 className="mt-8 font-serif text-2xl leading-relaxed md:text-3xl">
@@ -1383,7 +1722,7 @@ export default function ChallengeGamePage() {
                     Время вышло. Ответ на этот вопрос больше недоступен.
                     {!isHost && (
                       <p className="mt-2 text-white/45">
-                        Ожидаем переключения вопроса организатором.
+                        Ожидаем переключения вопроса.
                       </p>
                     )}
                   </div>

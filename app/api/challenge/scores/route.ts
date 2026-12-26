@@ -8,7 +8,10 @@ export async function GET(request: NextRequest) {
     const participant = await getApprovedGuest(request);
 
     if (!participant) {
-      return NextResponse.json({ error: "Нет доступа" }, { status: 401 });
+      return NextResponse.json(
+        { error: "Нет доступа" },
+        { status: 401 }
+      );
     }
 
     const { searchParams } = new URL(request.url);
@@ -21,38 +24,85 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    // 1. Проверяем существование игровой сессии
     const { data: session, error: sessionError } = await supabaseAdmin
       .from("challenge_sessions")
       .select("id")
       .eq("id", sessionId)
       .maybeSingle();
 
-    if (sessionError || !session) {
+    if (sessionError) {
+      console.error("CHALLENGE SESSION LOAD ERROR:", sessionError);
+
+      return NextResponse.json(
+        { error: "Не удалось проверить игровую сессию" },
+        { status: 500 }
+      );
+    }
+
+    if (!session) {
       return NextResponse.json(
         { error: "Игровая сессия не найдена" },
         { status: 404 }
       );
     }
 
-    const { data: participants, error: participantsError } =
+    // 2. Получаем только участников, реально подключившихся к Challenge
+    const { data: challengeParticipants, error: participantsError } =
       await supabaseAdmin
-        .from("participants")
-        .select("id, nickname, avatar_url")
-        .eq("status", "approved");
+        .from("challenge_participants")
+        .select("participant_id")
+        .eq("session_id", sessionId);
 
     if (participantsError) {
-      console.error("CHALLENGE PARTICIPANTS LOAD ERROR:", participantsError);
+      console.error(
+        "CHALLENGE ROSTER LOAD ERROR:",
+        participantsError
+      );
 
       return NextResponse.json(
-        { error: "Не удалось загрузить участников" },
+        { error: "Не удалось загрузить состав игры" },
         { status: 500 }
       );
     }
 
+    const participantIds = [
+      ...new Set(
+        (challengeParticipants || []).map((item) => item.participant_id)
+      ),
+    ];
+
+    // Если никто ещё не подключился, возвращаем пустой рейтинг
+    if (participantIds.length === 0) {
+      return NextResponse.json({ scores: [] });
+    }
+
+    // 3. Загружаем профили только участников текущей игры
+    const { data: participants, error: profilesError } =
+      await supabaseAdmin
+        .from("participants")
+        .select("id, nickname, avatar_url")
+        .in("id", participantIds)
+        .eq("status", "approved");
+
+    if (profilesError) {
+      console.error(
+        "CHALLENGE PARTICIPANT PROFILES ERROR:",
+        profilesError
+      );
+
+      return NextResponse.json(
+        { error: "Не удалось загрузить профили участников" },
+        { status: 500 }
+      );
+    }
+
+    // 4. Загружаем очки только для текущей игровой сессии
     const { data: scores, error: scoresError } = await supabaseAdmin
       .from("challenge_scores")
       .select("participant_id, total_points")
-      .eq("session_id", sessionId);
+      .eq("session_id", sessionId)
+      .in("participant_id", participantIds);
 
     if (scoresError) {
       console.error("CHALLENGE SCORES LOAD ERROR:", scoresError);
@@ -63,6 +113,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    // 5. Формируем рейтинг, включая участников с нулём очков
     const scoreMap = new Map(
       (scores || []).map((score) => [
         score.participant_id,

@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import { getApprovedGuest } from "@/lib/guest-session";
 import { supabaseAdmin } from "@/lib/supabase-admin";
@@ -11,13 +12,6 @@ export async function POST(request: NextRequest) {
 
     if (!participant) {
       return NextResponse.json({ error: "Нет доступа" }, { status: 401 });
-    }
-
-    if (!["CREATOR", "SUPPORT"].includes(participant.role)) {
-      return NextResponse.json(
-        { error: "Переключать вопросы может только организатор или помощник" },
-        { status: 403 }
-      );
     }
 
     const body = await request.json().catch(() => ({}));

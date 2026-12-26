@@ -57,12 +57,12 @@ export async function GET(request: NextRequest) {
         participant:participants!challenge_answers_participant_id_fkey (
           id,
           nickname,
-          avatar_url
+          avatar_url,
+          role
         )
       `)
       .eq("session_id", sessionId)
       .eq("review_status", "pending")
-      .neq("participant_id", reviewer.id)
       .order("created_at", { ascending: true });
 
     if (answersError) {
@@ -74,9 +74,29 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    const allowedAuthorRoles =
+      reviewer.role === "CREATOR"
+        ? ["SUPPORT", "GUEST"]
+        : ["CREATOR", "GUEST"];
+
+    const visibleAnswers = (answers || []).filter((answer) => {
+      if (answer.participant_id === reviewer.id) {
+        return false;
+      }
+
+      const participant = Array.isArray(answer.participant)
+        ? answer.participant[0]
+        : answer.participant;
+
+      return Boolean(
+        participant &&
+          allowedAuthorRoles.includes(participant.role)
+      );
+    });
+
     return NextResponse.json({
       success: true,
-      answers: answers || [],
+      answers: visibleAnswers,
     });
   } catch (error) {
     console.error("CHALLENGE PENDING API ERROR:", error);
