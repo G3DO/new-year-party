@@ -9,6 +9,7 @@ type Participant = {
   id: string;
   nickname: string;
   avatar_url: string | null;
+  role?: string;
 };
 
 type Reaction = {
@@ -68,12 +69,17 @@ export default function ChatPage() {
   const chatScrollRef = useRef<HTMLElement>(null);
   const loadRequestRef = useRef(0);
   const shouldScrollToBottomRef = useRef(false);
+  const isCreatorRef = useRef(false);
 
   const pendingReactionsRef = useRef<Map<string, PendingReaction>>(
     new Map()
   );
 
   const getSessionHeaders = useCallback((): HeadersInit => {
+    if (isCreatorRef.current) {
+      return {};
+    }
+
     const sessionToken = sessionStorage.getItem("guest_session_token");
 
     return sessionToken
@@ -85,15 +91,9 @@ export default function ChatPage() {
     const requestId = ++loadRequestRef.current;
 
     try {
-      const sessionToken = sessionStorage.getItem("guest_session_token");
-
-      if (!sessionToken) {
-        router.replace("/invite");
-        return;
-      }
-
       const response = await fetch("/api/chat/messages", {
         cache: "no-store",
+        credentials: "same-origin",
         headers: getSessionHeaders(),
       });
 
@@ -198,22 +198,32 @@ export default function ChatPage() {
 
   useEffect(() => {
     let active = true;
+    let interval: ReturnType<typeof setInterval> | null = null;
 
     async function initialize() {
       try {
-        const sessionToken = sessionStorage.getItem("guest_session_token");
+        // Сначала проверяем гостевую сессию.
+        const sessionToken = sessionStorage.getItem(
+          "guest_session_token"
+        );
 
-        if (!sessionToken) {
-          router.replace("/invite");
-          return;
+        let response: Response;
+
+        if (sessionToken) {
+          response = await fetch("/api/guest/me", {
+            cache: "no-store",
+            credentials: "same-origin",
+            headers: {
+              "x-guest-session": sessionToken,
+            },
+          });
+        } else {
+          // Если гостевого токена нет — проверяем CREATOR cookie.
+          response = await fetch("/api/guest/me", {
+            cache: "no-store",
+            credentials: "same-origin",
+          });
         }
-
-        const response = await fetch("/api/guest/me", {
-          cache: "no-store",
-          headers: {
-            "x-guest-session": sessionToken,
-          },
-        });
 
         if (!active) return;
 
@@ -231,8 +241,25 @@ export default function ChatPage() {
 
         if (!active) return;
 
-        setParticipant(data.participant);
+        const currentParticipant: Participant = data.participant;
+
+        // Запоминаем роль текущего пользователя.
+        isCreatorRef.current =
+          currentParticipant.role === "CREATOR";
+
+        setParticipant(currentParticipant);
+
+        // Загружаем сообщения после определения роли.
         await loadMessages();
+
+        if (!active) return;
+
+        // Запускаем обновление только после авторизации.
+        interval = setInterval(() => {
+          if (active) {
+            loadMessages();
+          }
+        }, 3000);
       } catch (error) {
         console.error(error);
 
@@ -245,13 +272,13 @@ export default function ChatPage() {
 
     initialize();
 
-    const interval = setInterval(() => {
-      if (active) loadMessages();
-    }, 3000);
-
     return () => {
       active = false;
-      clearInterval(interval);
+
+      if (interval) {
+        clearInterval(interval);
+      }
+
       loadRequestRef.current++;
     };
   }, [loadMessages, router]);
@@ -343,6 +370,7 @@ export default function ChatPage() {
     try {
       const response = await fetch("/api/chat/messages", {
         method: "POST",
+        credentials: "same-origin",
         headers: {
           "Content-Type": "application/json",
           ...getSessionHeaders(),
@@ -451,6 +479,7 @@ export default function ChatPage() {
     try {
       const response = await fetch("/api/chat/likes", {
         method: "POST",
+        credentials: "same-origin",
         headers: {
           "Content-Type": "application/json",
           ...getSessionHeaders(),
@@ -489,6 +518,7 @@ export default function ChatPage() {
     try {
       const response = await fetch(`/api/chat/messages/${id}`, {
         method: "DELETE",
+        credentials: "same-origin",
         headers: getSessionHeaders(),
       });
 
