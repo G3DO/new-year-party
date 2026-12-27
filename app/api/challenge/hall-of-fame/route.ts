@@ -11,13 +11,13 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: "Нет доступа" }, { status: 401 });
     }
 
-    // Берём самую новую сессию, а не последнюю завершённую.
-    // Это не позволяет старым тестовым результатам отображаться
-    // во время ожидания или проведения новой игры.
+    // Берём последнюю полностью завершённую игру.
+    // Новые ожидающие или активные сессии не скрывают результаты.
     const { data: session, error: sessionError } = await supabaseAdmin
       .from("challenge_sessions")
       .select("id, phase, status, updated_at, created_at")
-      .in("status", ["waiting", "active", "finished"])
+      .eq("status", "finished")
+      .eq("phase", "finished")
       .order("created_at", { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -31,13 +31,8 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // Если сессий нет или последняя ещё не завершена,
-    // Зал славы остаётся пустым.
-    if (
-      !session ||
-      session.status !== "finished" ||
-      session.phase !== "finished"
-    ) {
+    // Если завершённых игр ещё нет, пьедестал пустой.
+    if (!session) {
       return NextResponse.json({
         finished: false,
         winners: [],

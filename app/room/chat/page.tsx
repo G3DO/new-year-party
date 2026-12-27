@@ -202,7 +202,6 @@ export default function ChatPage() {
 
     async function initialize() {
       try {
-        // Сначала проверяем гостевую сессию.
         const sessionToken = sessionStorage.getItem(
           "guest_session_token"
         );
@@ -218,7 +217,6 @@ export default function ChatPage() {
             },
           });
         } else {
-          // Если гостевого токена нет — проверяем CREATOR cookie.
           response = await fetch("/api/guest/me", {
             cache: "no-store",
             credentials: "same-origin",
@@ -243,18 +241,15 @@ export default function ChatPage() {
 
         const currentParticipant: Participant = data.participant;
 
-        // Запоминаем роль текущего пользователя.
         isCreatorRef.current =
           currentParticipant.role === "CREATOR";
 
         setParticipant(currentParticipant);
 
-        // Загружаем сообщения после определения роли.
         await loadMessages();
 
         if (!active) return;
 
-        // Запускаем обновление только после авторизации.
         interval = setInterval(() => {
           if (active) {
             loadMessages();
@@ -544,6 +539,14 @@ export default function ChatPage() {
     return author?.nickname || "Участник";
   }
 
+  function getAuthorAvatar(message: Message) {
+    const author = Array.isArray(message.participants)
+      ? message.participants[0]
+      : message.participants;
+
+    return author?.avatar_url || null;
+  }
+
   function getReply(message: Message) {
     return messages.find((item) => item.id === message.reply_to_id);
   }
@@ -555,51 +558,64 @@ export default function ChatPage() {
     : null;
 
   return (
-    <main className="relative h-[100dvh] min-h-0 overflow-hidden bg-[#10090d] bg-[url('/images/new-year-bg.png')] bg-cover bg-center bg-fixed p-3 text-white sm:px-6 sm:py-6">
-      <div className="pointer-events-none fixed inset-0 bg-[#10090d]/55" />
-
+    <main className="relative h-[100dvh] min-h-0 overflow-hidden bg-[#10090d] bg-[url('/images/new-year-bg.png')] bg-cover bg-center p-3 text-white sm:px-6 sm:py-6">
       <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_top,#54233355,transparent_65%)]" />
 
-      <div className="relative mx-auto flex h-full min-h-0 w-full max-w-4xl flex-col overflow-hidden rounded-3xl border border-[#c8aa77]/40 bg-[#21151d]/75 shadow-2xl backdrop-blur-md">
-        <header className="shrink-0 border-b border-[#a98754]/30 bg-[#24151d]/40 p-5 sm:p-6">
-          <button
-            onClick={() => router.push("/room")}
-            className="mb-5 text-sm text-[#d8bd91] transition hover:text-white"
-          >
-            ← Назад в комнату
-          </button>
+      <div className="relative mx-auto flex h-full min-h-0 w-full max-w-4xl flex-col overflow-hidden rounded-3xl border border-[#c8aa77]/35 bg-gradient-to-b from-[#2b1a23]/90 via-[#21151d]/90 to-[#170e13]/95 shadow-2xl shadow-black/50 backdrop-blur-xl">
+        <header className="relative z-10 shrink-0 border-b border-[#c8aa77]/20 bg-gradient-to-r from-[#39232b]/70 via-[#24151d]/60 to-[#39232b]/70 px-5 py-5 sm:px-7 sm:py-6">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute right-8 top-0 h-32 w-32 rounded-full bg-[#d6ad5b]/10 blur-[65px]"
+          />
 
-          <div className="text-xs tracking-[0.3em] text-[#c5a675]">
-            PRIVATE PARTY · 2027
+          <div className="relative">
+            <button
+              onClick={() => router.push("/room")}
+              className="mb-6 inline-flex items-center gap-2 text-sm text-[#d8bd91]/75 transition hover:text-[#fff0d0]"
+            >
+              <span className="text-lg">←</span>
+              <span>Назад в комнату</span>
+            </button>
+
+            <div className="flex flex-col gap-3">
+              <h1 className="font-serif text-3xl font-medium tracking-wide text-[#fff0d0] drop-shadow-[0_2px_15px_rgba(214,173,91,0.12)] sm:text-4xl">
+                Общий чат
+              </h1>
+
+              <p className="text-xs tracking-wide text-white/45 sm:text-sm">
+                {participant
+                  ? `Вы вошли как ${participant.nickname}`
+                  : "Загрузка профиля..."}
+              </p>
+            </div>
           </div>
-
-          <h1 className="mt-2 text-3xl font-semibold tracking-wide">
-            Общий чат
-          </h1>
-
-          <p className="mt-2 text-sm text-white/55">
-            {participant
-              ? `Вы вошли как ${participant.nickname}`
-              : "Загрузка профиля..."}
-          </p>
         </header>
 
         <section
           ref={chatScrollRef}
-          className="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto overflow-x-hidden overscroll-contain bg-black/10 p-4 sm:p-6"
+          className="min-h-0 min-w-0 flex-1 space-y-5 overflow-y-auto overflow-x-hidden overscroll-contain p-4 sm:p-6"
         >
           {loading && (
-            <p className="py-10 text-center text-white/50">
-              Загружаем сообщения...
-            </p>
+            <div className="flex flex-col items-center justify-center py-16">
+              <div className="mb-4 text-3xl text-[#c8aa77]">✦</div>
+              <p className="text-sm text-white/45">
+                Загружаем сообщения...
+              </p>
+            </div>
           )}
 
           {!loading && messages.length === 0 && (
-            <div className="py-16 text-center">
-              <div className="text-4xl">🥂</div>
+            <div className="flex flex-col items-center justify-center py-16 text-center">
+              <div className="flex h-20 w-20 items-center justify-center rounded-full border border-[#c8aa77]/25 bg-[#c8aa77]/[0.07] text-4xl shadow-[0_0_40px_rgba(200,170,119,0.08)]">
+                🥂
+              </div>
 
-              <p className="mt-4 text-white/70">
-                Здесь пока тихо. Начните общение!
+              <p className="mt-6 font-serif text-xl text-[#f0dfc1]">
+                Вечер начинается!
+              </p>
+
+              <p className="mt-2 max-w-xs text-sm leading-6 text-white/45">
+                Здесь пока тихо. Напиши первое сообщение и собери всех за одним столом.
               </p>
             </div>
           )}
@@ -607,6 +623,9 @@ export default function ChatPage() {
           {messages.map((message) => {
             const own = message.participant_id === participant?.id;
             const reply = getReply(message);
+            const avatar = own
+              ? participant?.avatar_url
+              : getAuthorAvatar(message);
 
             const sortedReactions = [...message.reactions].sort(
               (a, b) => b.count - a.count
@@ -615,23 +634,37 @@ export default function ChatPage() {
             return (
               <article
                 key={message.id}
-                className={`flex min-w-0 ${
+                className={`flex min-w-0 items-end gap-2.5 ${
                   own ? "justify-end" : "justify-start"
                 }`}
               >
+                {!own && (
+                  <div className="mb-1 flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border border-[#c8aa77]/25 bg-[#3b2630] text-sm font-medium text-[#e4c995] shadow-md">
+                    {avatar ? (
+                      <img
+                        src={avatar}
+                        alt={getAuthor(message)}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      getAuthor(message).charAt(0).toUpperCase()
+                    )}
+                  </div>
+                )}
+
                 <div
-                  className={`min-w-0 max-w-[88%] overflow-hidden rounded-2xl border p-3 shadow-lg backdrop-blur-sm sm:max-w-[78%] ${
+                  className={`min-w-0 max-w-[82%] overflow-hidden rounded-2xl border p-3.5 shadow-lg backdrop-blur-md sm:max-w-[76%] ${
                     own
-                      ? "border-[#b99a69]/40 bg-[#60452f]/55"
-                      : "border-white/10 bg-[#21151d]/75"
+                      ? "rounded-br-md border-[#c8aa77]/35 bg-gradient-to-br from-[#634631]/75 to-[#39252a]/90"
+                      : "rounded-bl-md border-white/[0.09] bg-gradient-to-br from-[#35232c]/90 to-[#21151d]/90"
                   }`}
                 >
                   <div className="mb-2 flex min-w-0 items-center gap-2">
-                    <span className="min-w-0 break-words text-sm font-semibold text-[#e2c89d]">
+                    <span className="min-w-0 break-words text-sm font-semibold text-[#e4c995]">
                       {own ? "Вы" : getAuthor(message)}
                     </span>
 
-                    <span className="shrink-0 text-[11px] text-white/35">
+                    <span className="shrink-0 text-[10px] text-white/35">
                       {new Date(message.created_at).toLocaleTimeString(
                         "ru-RU",
                         {
@@ -643,7 +676,7 @@ export default function ChatPage() {
                   </div>
 
                   {reply && (
-                    <div className="mb-2 min-w-0 break-words rounded-lg border-l-2 border-[#c5a675] bg-black/25 px-3 py-2 text-xs text-white/55">
+                    <div className="mb-3 min-w-0 break-words rounded-lg border-l-2 border-[#c5a675]/70 bg-black/20 px-3 py-2 text-xs text-white/55">
                       Ответ на {getAuthor(reply)}:{" "}
                       {reply.deleted_at
                         ? "Сообщение удалено"
@@ -651,7 +684,7 @@ export default function ChatPage() {
                     </div>
                   )}
 
-                  <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+                  <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-white/90">
                     {message.deleted_at ? (
                       <span className="italic text-white/40">
                         Сообщение удалено
@@ -730,24 +763,35 @@ export default function ChatPage() {
                     </div>
                   )}
                 </div>
+
+                {own && (
+                  <div className="mb-1 flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border border-[#c8aa77]/35 bg-[#4b342a] text-sm font-medium text-[#f0d4a0] shadow-md">
+                    {avatar ? (
+                      <img
+                        src={avatar}
+                        alt={participant?.nickname || "Вы"}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      (participant?.nickname || "В").charAt(0).toUpperCase()
+                    )}
+                  </div>
+                )}
               </article>
             );
           })}
         </section>
 
-        <div className="shrink-0">
+        <div className="relative z-10 shrink-0 border-t border-[#c8aa77]/25 bg-[#1b1118] shadow-[0_-16px_40px_rgba(0,0,0,0.4)]">
           {error && (
-            <p className="px-5 pb-2 text-sm text-red-300">
+            <p className="px-5 pt-3 text-sm text-red-300">
               {error}
             </p>
           )}
 
-          <form
-            onSubmit={sendMessage}
-            className="border-t border-[#a98754]/30 bg-[#160e13]/65 p-4 backdrop-blur-md sm:p-5"
-          >
+          <form onSubmit={sendMessage} className="p-4 sm:p-5">
             {replyTo && (
-              <div className="mb-3 flex min-w-0 items-center justify-between rounded-xl border border-[#c5a675]/20 bg-white/[0.06] px-3 py-2 text-sm">
+              <div className="mb-3 flex min-w-0 items-center justify-between rounded-xl border border-[#c5a675]/25 bg-[#c8aa77]/[0.07] px-3 py-2.5 text-sm">
                 <span className="min-w-0 truncate text-white/65">
                   Ответ: {getAuthor(replyTo)} — {replyTo.content}
                 </span>
@@ -755,7 +799,8 @@ export default function ChatPage() {
                 <button
                   type="button"
                   onClick={() => setReplyTo(null)}
-                  className="ml-3 shrink-0 text-[#d8bd91]"
+                  className="ml-3 shrink-0 text-[#d8bd91] transition hover:text-white"
+                  aria-label="Отменить ответ"
                 >
                   ✕
                 </button>
@@ -775,21 +820,17 @@ export default function ChatPage() {
                 placeholder="Написать сообщение..."
                 maxLength={2000}
                 rows={2}
-                className="min-h-12 min-w-0 flex-1 resize-none rounded-2xl border border-white/10 bg-white/[0.07] px-4 py-3 text-base text-white outline-none placeholder:text-white/35 focus:border-[#c5a675]/60"
+                className="min-h-12 min-w-0 flex-1 resize-none rounded-2xl border border-[#c8aa77]/20 bg-white/[0.055] px-4 py-3 text-base text-white outline-none transition placeholder:text-white/30 focus:border-[#c5a675]/60 focus:bg-white/[0.08]"
               />
 
               <button
                 type="submit"
                 disabled={!content.trim() || sending}
-                className="shrink-0 rounded-2xl bg-[#b18b58] px-5 py-3 text-sm font-semibold text-[#1b1110] transition hover:bg-[#d0ad78] disabled:cursor-not-allowed disabled:opacity-40"
+                className="flex h-12 w-[116px] min-w-[116px] shrink-0 items-center justify-center whitespace-nowrap rounded-2xl border border-[#e4c995]/30 bg-gradient-to-b from-[#d1ad78] to-[#a9824f] px-3 py-3 text-sm font-semibold text-[#1b1110] shadow-[0_4px_18px_rgba(177,139,88,0.15)] transition-all hover:from-[#e2c18f] hover:to-[#bd9864] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {sending ? "..." : "Отправить"}
               </button>
             </div>
-
-            <p className="mt-2 text-[11px] text-white/30">
-              Enter — отправить · Shift + Enter — новая строка
-            </p>
           </form>
         </div>
       </div>

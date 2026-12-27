@@ -27,6 +27,7 @@ async function finishIfAllTasksClosed(sessionId: string) {
   const { error: finishError } = await supabaseAdmin
     .from("challenge_sessions")
     .update({
+      status: "finished",
       phase: "finished",
       question_started_at: null,
       question_ends_at: null,

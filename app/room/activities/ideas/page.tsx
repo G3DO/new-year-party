@@ -258,15 +258,15 @@ export default function IdeasPage() {
 
   return (
     <main
-  className="min-h-screen text-white"
-  style={{
-    backgroundImage:
-      "linear-gradient(rgba(8, 9, 13, 0.78), rgba(8, 9, 13, 0.9)), url('/images/new-year-bg.png')",
-    backgroundSize: "cover",
-    backgroundPosition: "center",
-    backgroundAttachment: "fixed",
-  }}
->
+      className="min-h-screen text-white"
+      style={{
+        backgroundImage:
+          "linear-gradient(rgba(8, 9, 13, 0.78), rgba(8, 9, 13, 0.9)), url('/images/new-year-bg.png')",
+        backgroundSize: "cover",
+        backgroundPosition: "center",
+        backgroundAttachment: "fixed",
+      }}
+    >
       <div className="mx-auto max-w-5xl px-5 pb-20 pt-10 md:px-8">
         <button
           onClick={() => router.push("/room/activities")}
@@ -312,7 +312,7 @@ export default function IdeasPage() {
               onChange={(e) => setTitle(e.target.value)}
               maxLength={150}
               placeholder="Название идеи"
-              className="w-full rounded-xl border border-white/10 bg-black/30 px-4 py-4 text-sm outline-none transition placeholder:text-white/25 focus:border-amber-400/50"
+              className="w-full rounded-xl border border-white/10 bg-black/30 px-4 py-4 text-base outline-none transition placeholder:text-white/25 focus:border-amber-400/50"
             />
 
             <textarea
@@ -321,7 +321,7 @@ export default function IdeasPage() {
               maxLength={1000}
               rows={4}
               placeholder="Расскажи, как это будет происходить..."
-              className="w-full resize-none rounded-xl border border-white/10 bg-black/30 px-4 py-4 text-sm outline-none transition placeholder:text-white/25 focus:border-amber-400/50"
+              className="w-full resize-none rounded-xl border border-white/10 bg-black/30 px-4 py-4 text-base outline-none transition"
             />
 
             {error && (

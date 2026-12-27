@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -138,7 +137,6 @@ export default function ChallengeGamePage() {
   const bonusTasksInFlightRef = useRef(false);
   const mountedRef = useRef(false);
 
-  // Защита от повторной регистрации участника в одной игровой сессии.
   const challengeJoinRef = useRef("");
 
   const serverOffsetRef = useRef(0);
@@ -253,7 +251,7 @@ export default function ChallengeGamePage() {
   );
 
   // Синхронизация игровой сессии и текущего вопроса.
-  // Если обновление уже выполняется, следующий запрос не теряется.
+  // Завершённая игра остаётся на финальном экране.
   const refreshGame = useCallback(async () => {
     if (refreshInFlightRef.current) {
       refreshRequestedRef.current = true;
@@ -275,6 +273,33 @@ export default function ChallengeGamePage() {
 
       const activeSession = sessionData.session as Session;
 
+      // ВАЖНО:
+      // Если игра завершена, не отправляем участника обратно в меню.
+      // Остаёмся на странице финальных результатов.
+      if (
+        activeSession.status === "finished" ||
+        activeSession.phase === "finished"
+      ) {
+        if (!mountedRef.current) return;
+
+        setSession(activeSession);
+        setCurrentQuestion(null);
+        setSelectedAnswer("");
+        setAnswerDraft("");
+        setAnswerResult(null);
+        setAnswered(false);
+        setTimeLeft(0);
+
+        currentQuestionIdRef.current = "";
+        timerSignatureRef.current = "";
+
+        void loadScores(activeSession.id);
+        void loadBonusTasks(activeSession.id);
+
+        return;
+      }
+
+      // Для остальных неактивных состояний сохраняем прежнее поведение.
       if (activeSession.status !== "active") {
         if (mountedRef.current) {
           router.replace("/room/activities/challenge");
@@ -423,7 +448,6 @@ export default function ChallengeGamePage() {
     calculateRemainingTime,
   ]);
 
-  // Отслеживаем время жизни компонента.
   useEffect(() => {
     mountedRef.current = true;
 
@@ -470,9 +494,6 @@ export default function ChallengeGamePage() {
   }, [router, getAuthHeaders]);
 
   // Фиксируем фактическое подключение участника к NEW YEAR CHALLENGE.
-  // Запрос выполняется один раз для пары sessionId + participantId.
-  // При временной ошибке повторяем попытку через 3 секунды.
-  // Этот механизм не вмешивается в таймер и переключение вопросов.
   useEffect(() => {
     if (
       !session ||
@@ -681,18 +702,7 @@ export default function ChallengeGamePage() {
 
   const questionExpired = timeLeft <= 0;
 
-  // НЕЗАВИСИМЫЙ АВТОПЕРЕХОД.
-  //
-  // В отличие от прежнего варианта, этот механизм не зависит от
-  // questionExpired и React-перерисовки.
-  //
-  // Каждые 250 мс проверяется реальный остаток времени по серверному
-  // дедлайну. Когда время истекает, отправляется запрос на переход.
-  //
-  // Если сервер отвечает 409, клиент синхронизируется и повторяет попытку.
-  // Если запрос завершается ошибкой, клиент также повторяет попытку.
-  // Серверный CAS защищает от двойного переключения вопроса.
-
+  // Автоматический переход между вопросами.
   useEffect(() => {
     if (
       !session ||
@@ -709,10 +719,8 @@ export default function ChallengeGamePage() {
       if (!mountedRef.current) return;
       if (advancingRef.current) return;
 
-      // Не отправляем запросы слишком часто после ответа сервера.
       if (Date.now() < advanceRetryAfterRef.current) return;
 
-      // Проверяем абсолютный дедлайн, а не React-состояние timeLeft.
       const remaining = calculateRemainingTime(session as Session);
 
       if (remaining > 0) return;
@@ -733,8 +741,6 @@ export default function ChallengeGamePage() {
         );
 
         if (response.ok) {
-          // Даже если сервер сообщил alreadyAdvanced, синхронизируемся
-          // с актуальным состоянием сессии.
           advanceRetryAfterRef.current = Date.now() + 1000;
 
           if (mountedRef.current) {
@@ -746,8 +752,6 @@ export default function ChallengeGamePage() {
         }
 
         if (response.status === 409) {
-          // Например, сервер считает, что дедлайн ещё не наступил,
-          // либо вопрос уже переключил другой участник.
           advanceRetryAfterRef.current = Date.now() + 1000;
 
           if (mountedRef.current) {
@@ -779,7 +783,6 @@ export default function ChallengeGamePage() {
       }
     }
 
-    // Проверяем сразу, не ожидая первого интервала.
     void tryAdvanceQuestion();
 
     const watchdog = window.setInterval(() => {
@@ -1029,9 +1032,6 @@ export default function ChallengeGamePage() {
   const isFinished = session?.phase === "finished";
   const isPaused = session?.is_paused === true;
 
-  // Получаем ВСЕ активные задания текущего участника.
-  // Это важно, если при небольшом количестве игроков одному человеку
-  // назначено больше одного бонусного задания.
   const myBonusTasks = bonusTasks.filter(
     (task) =>
       task.participant_id === participantId && task.status === "offered"
@@ -1302,7 +1302,7 @@ export default function ChallengeGamePage() {
                               {String(task.task_number).padStart(2, "0")}
                             </p>
                             <span className="text-sm text-amber-200">
-                              +{task.points} баллов
+                              +{task.points} {getPointsLabel(task.points)}
                             </span>
                           </div>
 
@@ -1413,7 +1413,7 @@ export default function ChallengeGamePage() {
           <section className="space-y-10">
             <div className="text-center">
               <p className="text-xs tracking-[0.35em] text-amber-200/60">
-                NEW YEAR CHALLENGE · 2027
+                NEW YEAR CHALLENGE
               </p>
 
               <h2 className="mt-5 font-serif text-4xl text-amber-100 md:text-5xl">
@@ -1421,30 +1421,86 @@ export default function ChallengeGamePage() {
               </h2>
 
               <p className="mt-4 text-sm text-white/55">
-                Пять раундов. Пять испытаний. И только один чемпион.
+                Игра завершена. Время узнать результаты.
               </p>
             </div>
 
             {winner ? (
               <>
-                <div className="relative overflow-hidden rounded-3xl border border-amber-200/30 bg-gradient-to-b from-[#4a351b]/70 to-[#160d12]/85 px-6 py-12 text-center shadow-2xl shadow-black/20 backdrop-blur-md">
-                  <div className="text-5xl">🏆</div>
+                {/* Главная карточка чемпиона */}
+                <div className="relative isolate overflow-hidden rounded-3xl border border-[#d8b66d]/50 bg-gradient-to-b from-[#3a2a19]/95 via-[#211711]/95 to-[#130d10]/95 px-6 py-12 text-center shadow-2xl shadow-black/40 backdrop-blur-md md:px-12 md:py-14">
+                  {/* Мягкое золотое свечение */}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-1/2 top-0 -z-10 h-64 w-64 -translate-x-1/2 rounded-full bg-[#d6ad5b]/15 blur-[85px]"
+                  />
 
-                  <p className="mt-6 text-[10px] tracking-[0.4em] text-amber-200/60">
-                    ЧЕМПИОН ВЕЧЕРА
-                  </p>
+                  {/* Внутренняя рамка */}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-3 rounded-[1.25rem] border border-[#d8b66d]/15"
+                  />
 
-                  <h3 className="mt-4 font-serif text-4xl text-amber-100 md:text-5xl">
-                    {winner.participant?.nickname ?? "Победитель"}
-                  </h3>
+                  {/* Декоративные угловые акценты */}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-6 top-6 h-8 w-8 border-l border-t border-[#e6c77e]/50"
+                  />
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute right-6 top-6 h-8 w-8 border-r border-t border-[#e6c77e]/50"
+                  />
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute bottom-6 left-6 h-8 w-8 border-b border-l border-[#e6c77e]/50"
+                  />
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute bottom-6 right-6 h-8 w-8 border-b border-r border-[#e6c77e]/50"
+                  />
 
-                  <p className="mt-5 text-2xl tabular-nums text-amber-200">
-                    {winner.total_points} баллов
-                  </p>
+                  <div className="relative">
+                    <div className="mx-auto flex h-24 w-24 items-center justify-center rounded-full border border-[#e6c77e]/40 bg-[#d6ad5b]/[0.08] shadow-[0_0_55px_rgba(214,173,91,0.16)]">
+                      <span
+                        className="text-5xl drop-shadow-[0_0_18px_rgba(230,199,126,0.45)]"
+                        role="img"
+                        aria-label="Кубок победителя"
+                      >
+                        🏆
+                      </span>
+                    </div>
 
-                  <p className="mt-4 text-xs tracking-[0.2em] text-white/40">
-                    NEW YEAR CHALLENGE · 2027
-                  </p>
+                    <p className="mt-8 text-[10px] font-medium tracking-[0.45em] text-[#e6c77e]/80">
+                      ЧЕМПИОН ВЕЧЕРА
+                    </p>
+
+                    <div className="mx-auto mt-5 flex max-w-xl items-center justify-center gap-4">
+                      <span className="hidden h-px flex-1 bg-gradient-to-r from-transparent to-[#d8b66d]/50 sm:block" />
+
+                      <h3 className="max-w-full break-words font-serif text-4xl leading-tight text-[#fff0c7] drop-shadow-[0_2px_18px_rgba(214,173,91,0.2)] md:text-5xl">
+                        {winner.participant?.nickname ?? "Победитель"}
+                      </h3>
+
+                      <span className="hidden h-px flex-1 bg-gradient-to-l from-transparent to-[#d8b66d]/50 sm:block" />
+                    </div>
+
+                    <div className="mx-auto mt-7 flex max-w-xs flex-col items-center">
+                      <div className="mt-5 flex items-baseline justify-center gap-2">
+                        <span className="font-serif text-5xl tabular-nums text-[#f0cf83] drop-shadow-[0_0_20px_rgba(214,173,91,0.2)] md:text-6xl">
+                          {winner.total_points}
+                        </span>
+                        <span className="text-xs font-medium tracking-[0.2em] text-[#e6c77e]/80">
+                          {getPointsLabel(winner.total_points).toUpperCase()}
+                        </span>
+                      </div>
+
+                      <div className="mt-5 h-px w-20 bg-gradient-to-r from-transparent via-[#d8b66d]/70 to-transparent" />
+                    </div>
+
+                    <p className="mt-7 text-[10px] font-medium tracking-[0.35em] text-white/40">
+                      NEW YEAR CHALLENGE
+                    </p>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-3 items-end gap-3 md:gap-5">
@@ -1452,19 +1508,16 @@ export default function ChallengeGamePage() {
                     {
                       score: secondPlace,
                       place: "02",
-                      label: "ВТОРОЕ МЕСТО",
                       height: "min-h-36",
                     },
                     {
                       score: winner,
                       place: "01",
-                      label: "ПОБЕДИТЕЛЬ",
                       height: "min-h-48",
                     },
                     {
                       score: thirdPlace,
                       place: "03",
-                      label: "ТРЕТЬЕ МЕСТО",
                       height: "min-h-32",
                     },
                   ].map((item) => (
@@ -1482,12 +1535,8 @@ export default function ChallengeGamePage() {
 
                       <p className="mt-2 text-xs tabular-nums text-amber-200/70">
                         {item.score
-                          ? `${item.score.total_points} баллов`
+                          ? `${item.score.total_points} ${getPointsLabel(item.score.total_points)}`
                           : "—"}
-                      </p>
-
-                      <p className="mt-3 text-[8px] tracking-[0.15em] text-white/40">
-                        {item.label}
                       </p>
                     </div>
                   ))}
@@ -1535,7 +1584,7 @@ export default function ChallengeGamePage() {
                     </div>
 
                     <span className="text-sm tabular-nums text-amber-200">
-                      {score.total_points} баллов
+                      {score.total_points} {getPointsLabel(score.total_points)}
                     </span>
                   </div>
                 ))}
@@ -1640,7 +1689,7 @@ export default function ChallengeGamePage() {
                       rows={4}
                       maxLength={1000}
                       placeholder="Напиши свой ответ..."
-                      className="w-full resize-y rounded-2xl border border-white/15 bg-black/35 px-5 py-4 text-sm leading-relaxed text-white outline-none transition placeholder:text-white/30 focus:border-amber-200/50 disabled:opacity-50"
+                      className="w-full resize-y rounded-2xl border border-white/15 bg-black/35 px-5 py-4 text-base leading-relaxed text-white outline-none transition placeholder:text-white/30 focus:border-amber-200/50 disabled:opacity-50"
                     />
 
                     <button
