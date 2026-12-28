@@ -1,20 +1,7 @@
-
 import { NextRequest, NextResponse } from "next/server";
 import { getApprovedGuest } from "@/lib/guest-session";
 import { supabaseAdmin } from "@/lib/supabase-admin";
-
-const TASK_BANK = [
-  { text: "Произнеси оригинальный новогодний тост.", points: 5 },
-  { text: "Изобрази бой курантов без слов.", points: 5 },
-  { text: "Назови три своих достижения за этот год.", points: 5 },
-  { text: "Придумай новогоднее предсказание для любого участника.", points: 5 },
-  { text: "Назови пять новогодних фильмов за 15 секунд.", points: 5 },
-  { text: "Спой припев любой новогодней песни.", points: 10 },
-  { text: "Рассмеши всех участников за 30 секунд.", points: 10 },
-  { text: "Изобрази известного персонажа, чтобы остальные угадали.", points: 10 },
-  { text: "Придумай рекламный слоган для нашей вечеринки.", points: 10 },
-  { text: "Расскажи самую смешную историю этого года.", points: 10 },
-];
+import { BONUS_TASK_BANK } from "@/lib/challenge/bonus-task-bank";
 
 function shuffle<T>(items: T[]): T[] {
   const result = [...items];
@@ -92,7 +79,7 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// Создание пяти случайных бонусных заданий
+// Создание пяти бонусных заданий из общего банка
 export async function POST(request: NextRequest) {
   try {
     const participant = await getApprovedGuest(request);
@@ -188,7 +175,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const selectedTasks = shuffle(TASK_BANK).slice(0, 5);
+    const selectedTasks = shuffle([...BONUS_TASK_BANK]);
     const shuffledParticipantIds = shuffle(participantIds);
 
     const taskRows = selectedTasks.map((task, index) => ({

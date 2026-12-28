@@ -12,6 +12,22 @@ type Participant = {
   status: string;
 };
 
+type AttendanceStatus =
+  | "точно_буду"
+  | "пока_не_уверен"
+  | "не_смогу_прийти"
+  | null;
+
+type RoomMember = {
+  id: string;
+  nickname: string;
+  avatar_url: string | null;
+  role: string;
+  hidden: boolean;
+  room_joined_at: string;
+  attendance_status: AttendanceStatus;
+};
+
 type Winner = {
   participant_id: string;
   nickname: string;
@@ -23,20 +39,47 @@ function getPointsLabel(points: number) {
   const lastTwo = points % 100;
   const lastOne = points % 10;
 
-  if (lastTwo >= 11 && lastTwo <= 14) {
-    return "баллов";
-  }
-
-  if (lastOne === 1) {
-    return "балл";
-  }
-
-  if (lastOne >= 2 && lastOne <= 4) {
-    return "балла";
-  }
+  if (lastTwo >= 11 && lastTwo <= 14) return "баллов";
+  if (lastOne === 1) return "балл";
+  if (lastOne >= 2 && lastOne <= 4) return "балла";
 
   return "баллов";
 }
+
+function getAttendanceLabel(status: AttendanceStatus) {
+  switch (status) {
+    case "точно_буду":
+      return "Точно буду";
+    case "пока_не_уверен":
+      return "Пока не уверен";
+    case "не_смогу_прийти":
+      return "Не смогу прийти";
+    default:
+      return "Не ответил";
+  }
+}
+
+function getAttendanceStyle(status: AttendanceStatus) {
+  switch (status) {
+    case "точно_буду":
+      return "border-emerald-400/25 bg-emerald-400/10 text-emerald-300";
+    case "пока_не_уверен":
+      return "border-amber-300/25 bg-amber-300/10 text-amber-200";
+    case "не_смогу_прийти":
+      return "border-red-300/25 bg-red-300/10 text-red-300";
+    default:
+      return "border-white/10 bg-white/[0.04] text-white/40";
+  }
+}
+
+const attendanceOptions: {
+  value: Exclude<AttendanceStatus, null>;
+  label: string;
+}[] = [
+  { value: "точно_буду", label: "Точно буду" },
+  { value: "пока_не_уверен", label: "Пока не уверен" },
+  { value: "не_смогу_прийти", label: "Не смогу прийти" },
+];
 
 const modules = [
   {
@@ -171,6 +214,30 @@ function ModuleIcon({ name }: { name: string }) {
   );
 }
 
+function MemberAvatar({
+  member,
+  size = "h-10 w-10",
+}: {
+  member: RoomMember;
+  size?: string;
+}) {
+  return (
+    <div
+      className={`${size} flex shrink-0 items-center justify-center overflow-hidden rounded-full border border-[#c8aa77]/40 bg-[#38232c] text-sm font-medium text-[#e4c995]`}
+    >
+      {member.avatar_url ? (
+        <img
+          src={member.avatar_url}
+          alt={member.nickname}
+          className="h-full w-full object-cover"
+        />
+      ) : (
+        member.nickname.charAt(0).toUpperCase()
+      )}
+    </div>
+  );
+}
+
 export default function RoomPage() {
   const router = useRouter();
 
@@ -178,6 +245,140 @@ export default function RoomPage() {
   const [loading, setLoading] = useState(true);
   const [winners, setWinners] = useState<Winner[]>([]);
   const [challengeFinished, setChallengeFinished] = useState(false);
+
+  const [companyMembers, setCompanyMembers] = useState<RoomMember[]>([]);
+  const [companyExpanded, setCompanyExpanded] = useState(false);
+  const [companyLoading, setCompanyLoading] = useState(true);
+  const [companyError, setCompanyError] = useState("");
+  const [updatingMemberId, setUpdatingMemberId] = useState<string | null>(null);
+  const [updatingAttendance, setUpdatingAttendance] = useState(false);
+
+  const isCreator = participant?.role === "CREATOR";
+
+  const visibleMembers = companyMembers.filter((member) => !member.hidden);
+  const hiddenMembers = companyMembers.filter((member) => member.hidden);
+
+  function getSessionHeaders(): Record<string, string> {
+    const sessionToken = sessionStorage.getItem("guest_session_token");
+
+    return sessionToken
+      ? { "x-guest-session": sessionToken }
+      : {};
+  }
+
+  async function loadCompanyMembers() {
+    try {
+      const response = await fetch("/api/room/presence", {
+        cache: "no-store",
+        headers: getSessionHeaders(),
+      });
+
+      if (!response.ok) {
+        throw new Error("Не удалось загрузить список участников");
+      }
+
+      const data = await response.json();
+
+      setCompanyMembers(data.participants || []);
+      setCompanyError("");
+    } catch (error) {
+      console.error("COMPANY MEMBERS LOAD ERROR:", error);
+      setCompanyError("Не удалось загрузить список компании");
+    } finally {
+      setCompanyLoading(false);
+    }
+  }
+
+  async function toggleMemberVisibility(
+    memberId: string,
+    hidden: boolean
+  ) {
+    if (!isCreator || updatingMemberId) return;
+
+    setUpdatingMemberId(memberId);
+    setCompanyError("");
+
+    try {
+      const response = await fetch("/api/room/presence", {
+        method: "PATCH",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+          ...getSessionHeaders(),
+        },
+        body: JSON.stringify({
+          participantId: memberId,
+          hidden,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось изменить список");
+      }
+
+      await loadCompanyMembers();
+    } catch (error) {
+      console.error("COMPANY MEMBER UPDATE ERROR:", error);
+      setCompanyError(
+        error instanceof Error
+          ? error.message
+          : "Не удалось изменить список"
+      );
+    } finally {
+      setUpdatingMemberId(null);
+    }
+  }
+
+  async function updateAttendanceStatus(
+    attendanceStatus: AttendanceStatus
+  ) {
+    if (updatingAttendance) return;
+
+    setUpdatingAttendance(true);
+    setCompanyError("");
+
+    try {
+      const response = await fetch("/api/room/presence", {
+        method: "PATCH",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+          ...getSessionHeaders(),
+        },
+        body: JSON.stringify({
+          attendanceStatus,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось сохранить статус");
+      }
+
+      setCompanyMembers((current) =>
+        current.map((member) =>
+          member.id === participant?.id
+            ? {
+                ...member,
+                attendance_status: data.attendanceStatus ?? null,
+              }
+            : member
+        )
+      );
+    } catch (error) {
+      console.error("ATTENDANCE STATUS UPDATE ERROR:", error);
+      setCompanyError(
+        error instanceof Error
+          ? error.message
+          : "Не удалось сохранить статус посещения"
+      );
+    } finally {
+      setUpdatingAttendance(false);
+    }
+  }
 
   useEffect(() => {
     let isMounted = true;
@@ -237,6 +438,10 @@ export default function RoomPage() {
         } catch (presenceError) {
           console.error("ROOM PRESENCE REQUEST ERROR:", presenceError);
         }
+
+        if (isMounted) {
+          await loadCompanyMembers();
+        }
       } catch (error) {
         console.error(error);
       } finally {
@@ -257,9 +462,7 @@ export default function RoomPage() {
             : {},
         });
 
-        if (!response.ok) {
-          return;
-        }
+        if (!response.ok) return;
 
         const data = await response.json();
 
@@ -275,11 +478,18 @@ export default function RoomPage() {
     checkAccess();
     loadHallOfFame();
 
-    const interval = setInterval(loadHallOfFame, 10000);
+    const hallInterval = setInterval(loadHallOfFame, 10000);
+
+    const companyInterval = setInterval(() => {
+      if (isMounted) {
+        void loadCompanyMembers();
+      }
+    }, 15000);
 
     return () => {
       isMounted = false;
-      clearInterval(interval);
+      clearInterval(hallInterval);
+      clearInterval(companyInterval);
     };
   }, [router]);
 
@@ -304,6 +514,10 @@ export default function RoomPage() {
     winners[0],
     winners[2],
   ];
+
+  const myAttendanceStatus =
+    companyMembers.find((member) => member.id === participant.id)
+      ?.attendance_status ?? null;
 
   return (
     <main
@@ -357,6 +571,249 @@ export default function RoomPage() {
           </div>
         </section>
 
+        {/* НАША КОМПАНИЯ */}
+        <section className="mx-auto mt-6 max-w-3xl overflow-hidden rounded-2xl border border-[#c8aa77]/25 bg-gradient-to-br from-[#30202a]/90 via-[#24151d]/90 to-[#170e13]/90 shadow-xl shadow-black/20 backdrop-blur-xl">
+          <button
+            type="button"
+            onClick={() => setCompanyExpanded((value) => !value)}
+            aria-expanded={companyExpanded}
+            className="flex w-full items-center justify-between gap-3 px-4 py-4 text-left transition-colors hover:bg-white/[0.025] sm:gap-4 sm:px-6"
+          >
+            <div className="min-w-0 flex-1">
+              <p className="text-[10px] font-medium tracking-[0.32em] text-[#c8aa77]">
+                НАША КОМПАНИЯ
+              </p>
+
+              <p className="mt-1 text-xs text-white/45">
+                {companyLoading
+                  ? "Загружаем участников..."
+                  : `${visibleMembers.length} ${
+                      visibleMembers.length === 1
+                        ? "участник"
+                        : visibleMembers.length >= 2 &&
+                            visibleMembers.length <= 4
+                          ? "участника"
+                          : "участников"
+                    }`}
+              </p>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2 sm:gap-4">
+              {/* На телефонах показываем максимум 3 аватарки */}
+              <div className="flex -space-x-3 sm:hidden">
+                {visibleMembers.slice(0, 3).map((member) => (
+                  <div
+                    key={member.id}
+                    className="rounded-full ring-2 ring-[#24151d]"
+                    title={member.nickname}
+                  >
+                    <MemberAvatar member={member} size="h-8 w-8" />
+                  </div>
+                ))}
+
+                {visibleMembers.length > 3 && (
+                  <div className="flex h-8 w-8 items-center justify-center rounded-full border border-[#c8aa77]/40 bg-[#38232c] text-[9px] text-[#e4c995] ring-2 ring-[#24151d]">
+                    +{visibleMembers.length - 3}
+                  </div>
+                )}
+              </div>
+
+              {/* На компьютерах показываем максимум 5 аватарок */}
+              <div className="hidden -space-x-3 sm:flex">
+                {visibleMembers.slice(0, 5).map((member) => (
+                  <div
+                    key={member.id}
+                    className="rounded-full ring-2 ring-[#24151d]"
+                    title={member.nickname}
+                  >
+                    <MemberAvatar member={member} size="h-9 w-9" />
+                  </div>
+                ))}
+
+                {visibleMembers.length > 5 && (
+                  <div className="flex h-9 w-9 items-center justify-center rounded-full border border-[#c8aa77]/40 bg-[#38232c] text-[10px] text-[#e4c995] ring-2 ring-[#24151d]">
+                    +{visibleMembers.length - 5}
+                  </div>
+                )}
+              </div>
+
+              <svg
+                viewBox="0 0 24 24"
+                className={`h-5 w-5 shrink-0 text-[#c8aa77] transition-transform duration-300 ${
+                  companyExpanded ? "rotate-180" : ""
+                }`}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </div>
+          </button>
+
+          {companyExpanded && (
+            <div className="border-t border-[#c8aa77]/15 px-5 py-5 sm:px-6">
+              {companyError && (
+                <p className="mb-4 text-xs text-red-300/80">
+                  {companyError}
+                </p>
+              )}
+
+              {companyLoading ? (
+                <p className="py-4 text-center text-xs text-white/40">
+                  Загружаем список...
+                </p>
+              ) : visibleMembers.length === 0 ? (
+                <p className="py-4 text-center text-xs text-white/40">
+                  Пока здесь никого нет.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {visibleMembers.map((member) => {
+                    const isMe = member.id === participant.id;
+
+                    return (
+                      <div
+                        key={member.id}
+                        className="flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-black/10 px-3 py-3 sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <MemberAvatar member={member} />
+
+                          <div className="min-w-0">
+                            <p className="truncate text-sm text-[#f1dfbd]">
+                              {member.nickname}
+                              {isMe && (
+                                <span className="ml-2 text-[10px] text-white/35">
+                                  (вы)
+                                </span>
+                              )}
+                            </p>
+
+                            {member.role === "CREATOR" && (
+                              <p className="mt-0.5 text-[9px] tracking-wider text-[#c8aa77]/70">
+                                CREATOR
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:justify-end">
+                          {isMe ? (
+                            <select
+                              value={myAttendanceStatus ?? ""}
+                              disabled={updatingAttendance}
+                              onChange={(event) =>
+                                void updateAttendanceStatus(
+                                  event.target.value === ""
+                                    ? null
+                                    : (event.target.value as AttendanceStatus)
+                                )
+                              }
+                              aria-label="Мой статус посещения"
+                              className={`w-full min-w-0 rounded-lg border px-3 py-2 text-xs outline-none transition focus:border-[#d9b66f]/60 disabled:cursor-wait disabled:opacity-50 sm:w-auto ${getAttendanceStyle(
+                                myAttendanceStatus
+                              )}`}
+                            >
+                              <option value="" className="bg-[#24151d] text-white">
+                                Не ответил
+                              </option>
+
+                              {attendanceOptions.map((option) => (
+                                <option
+                                  key={option.value}
+                                  value={option.value}
+                                  className="bg-[#24151d] text-white"
+                                >
+                                  {option.label}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span
+                              className={`inline-flex max-w-full items-center rounded-lg border px-3 py-2 text-[11px] ${getAttendanceStyle(
+                                member.attendance_status
+                              )}`}
+                            >
+                              {getAttendanceLabel(member.attendance_status)}
+                            </span>
+                          )}
+
+                          {isCreator && member.role !== "CREATOR" && (
+                            <button
+                              type="button"
+                              disabled={updatingMemberId === member.id}
+                              onClick={() =>
+                                void toggleMemberVisibility(member.id, true)
+                              }
+                              className="shrink-0 rounded-lg border border-[#c8aa77]/20 px-3 py-2 text-[10px] text-[#c8aa77]/70 transition hover:border-red-300/40 hover:text-red-200 disabled:opacity-40"
+                            >
+                              {updatingMemberId === member.id
+                                ? "..."
+                                : "Скрыть"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {isCreator && hiddenMembers.length > 0 && (
+                <div className="mt-6 border-t border-[#c8aa77]/15 pt-5">
+                  <p className="mb-3 text-[10px] font-medium tracking-[0.25em] text-white/35">
+                    СКРЫТЫЕ УЧАСТНИКИ
+                  </p>
+
+                  <div className="space-y-2">
+                    {hiddenMembers.map((member) => (
+                      <div
+                        key={member.id}
+                        className="flex flex-col gap-3 rounded-xl border border-white/[0.05] bg-black/15 px-3 py-3 opacity-65 sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <MemberAvatar member={member} />
+
+                          <div className="min-w-0">
+                            <p className="truncate text-sm text-white/65">
+                              {member.nickname}
+                            </p>
+
+                            <span
+                              className={`mt-1 inline-flex rounded-lg border px-2 py-1 text-[10px] ${getAttendanceStyle(
+                                member.attendance_status
+                              )}`}
+                            >
+                              {getAttendanceLabel(member.attendance_status)}
+                            </span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={updatingMemberId === member.id}
+                          onClick={() =>
+                            void toggleMemberVisibility(member.id, false)
+                          }
+                          className="shrink-0 rounded-lg border border-[#c8aa77]/25 px-3 py-2 text-[10px] text-[#e4c995] transition hover:bg-[#c8aa77]/10 disabled:opacity-40"
+                        >
+                          {updatingMemberId === member.id
+                            ? "..."
+                            : "Вернуть"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
         {/* ОСНОВНЫЕ РАЗДЕЛЫ */}
         <section className="mt-10 sm:mt-12">
           <div className="mb-5 text-center">
@@ -366,7 +823,7 @@ export default function RoomPage() {
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {modules.map((item, index) => (
+            {modules.map((item) => (
               <button
                 key={item.title}
                 type="button"
@@ -464,7 +921,9 @@ export default function RoomPage() {
                       />
                     ) : (
                       <span className="text-2xl text-[#c8aa77]/60 sm:text-3xl">
-                        {winner ? winner.nickname.charAt(0).toUpperCase() : "?"}
+                        {winner
+                          ? winner.nickname.charAt(0).toUpperCase()
+                          : "?"}
                       </span>
                     )}
                   </div>
